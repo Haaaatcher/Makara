@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[command(
     name = "makara",
     version,
-    about = "Record and sync AI API credentials. Encrypted, synced via your own GitHub private repo",
+    about = "Record and sync AI API credentials. Encrypted, synced via your own GitHub secret gist",
     disable_help_subcommand = true
 )]
 pub struct Cli {
@@ -23,24 +23,25 @@ pub struct Cli {
 /// 全部子命令（docs/design.md §7）。
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 初始化：设主密码、建本地仓库，可选绑远端。
-    #[command(
-        about = "Initialize: set the passphrase, create the local repo, optionally bind a remote"
-    )]
-    /// 初始化本机（已初始化时自动转为保险合并式重绑，数据不丢）。
+    /// 初始化本机：设主密码，可选绑定 GitHub secret gist。
     ///
-    /// 自动判断三件事：未授权 → 浏览器授权；仓库不存在 → 自动创建
-    /// 私有仓库；远端有数据 → 下载并与本地合并。
+    /// 绑定需要用户提供两样东西——GitHub token（`gist` 权限）与 gist
+    /// 地址：交互态逐项询问并给出官方文档指引；非交互态用位置参数给
+    /// 地址、`--token-stdin` 给令牌。远端有数据 → 下载并与本地合并，
+    /// 空 gist → 上传基线。
     #[command(
-        about = "Initialize: authorize GitHub if needed, create/reuse the private repo, download or upload the vault"
+        about = "Initialize: set the passphrase, optionally bind a GitHub secret gist (token + gist), download or upload the vault"
     )]
     Init {
-        /// 仓库（可跳过交互直接指定）：`owner/name`、完整 GitHub URL，
-        /// 或裸仓库名（归属当前授权账号）。缺省 = 交互式询问。
+        /// 同步 gist：gist id 或 gist.github.com URL。缺省 = 交互询问。
+        #[arg(help = "The sync gist (id or gist.github.com URL); omit to choose interactively")]
+        gist: Option<String>,
+        /// 从 stdin 第一行读 GitHub token（不进命令行参数与 shell 历史）。
         #[arg(
-            help = "GitHub repo (owner/name, full URL, or bare name); omit to be asked interactively"
+            long,
+            help = "Read the GitHub token from the first stdin line (needs the `gist` scope)"
         )]
-        repo: Option<String>,
+        token_stdin: bool,
     },
 
     /// 交互式添加一条记录（缺省的参数会逐项询问）。
@@ -204,12 +205,12 @@ pub enum Command {
     #[command(about = "Sync: pull + merge + push")]
     Sync,
 
-    /// 查看仓库与同步状态。
-    #[command(about = "Show repository and sync status")]
+    /// 查看同步状态。
+    #[command(about = "Show sync status")]
     Status,
 
-    /// 管理远端仓库。
-    #[command(about = "Manage the remote repository")]
+    /// 管理同步 gist。
+    #[command(about = "Manage the sync gist")]
     Remote {
         #[command(subcommand)]
         action: RemoteAction,
@@ -250,9 +251,18 @@ pub enum Command {
 /// `remote` 子命令。
 #[derive(Debug, Subcommand)]
 pub enum RemoteAction {
-    /// 设置或更换远端仓库地址。
-    #[command(about = "Set or replace the remote repository URL")]
-    Set { url: String },
+    /// 设置或更换同步 gist（gist id 或 gist.github.com URL）。
+    #[command(about = "Set or replace the sync gist (a gist id or gist.github.com URL)")]
+    Set {
+        /// gist id 或 gist.github.com URL。
+        url: String,
+        /// 从 stdin 第一行读 GitHub token（不进命令行参数与 shell 历史）。
+        #[arg(
+            long,
+            help = "Read the GitHub token from the first stdin line (needs the `gist` scope)"
+        )]
+        token_stdin: bool,
+    },
     /// 查看当前远端配置。
     #[command(about = "Show the current remote")]
     Show,
@@ -261,6 +271,34 @@ pub enum RemoteAction {
         about = "Unbind the remote and forget the GitHub authorization on this machine (the vault is untouched)"
     )]
     Unset,
+    /// 网络代理（D71/D73）：无参查看（凭据打码）；带 URL 设置（格式校验通过才落盘，
+    /// 保存后即测连通）；--unset 清除。作用于全部出网流量（同步/授权/校验/更新）。
+    /// 认证用 --user（+ --password-stdin），组合 percent-encode 进代理地址。
+    #[command(
+        about = "Show, set or clear the network proxy used for all outbound traffic",
+        long_about = "Show, set or clear the network proxy used for all outbound traffic\n\nWith no argument, shows the current proxy (credentials masked).\nWith a URL, validates it, saves it and immediately tests connectivity through it.\n--unset clears the proxy (falls back to HTTP(S)_PROXY env vars, then direct).\n\nFor authenticated proxies pass --user (and --password-stdin, or you will be\nprompted in a terminal); the credentials are percent-encoded into the saved URL."
+    )]
+    Proxy {
+        /// 代理 URL（http/https/socks5/socks5h，e.g. http://127.0.0.1:7897；省略 = 查看）。
+        #[arg(help = "Proxy URL (http, https, socks5 or socks5h); omit to show the current proxy")]
+        url: Option<String>,
+        /// 清除代理设置。
+        #[arg(long, conflicts_with = "url", help = "Clear the proxy setting")]
+        unset: bool,
+        /// 代理认证用户名（D73；与 --password-stdin 组合，TTY 下密码走隐藏输入）。
+        #[arg(
+            long,
+            help = "Username for proxy authentication (combined into the saved proxy URL)"
+        )]
+        user: Option<String>,
+        /// 从 stdin 第一行读代理密码（不进命令行参数与 shell 历史；需 --user）。
+        #[arg(
+            long,
+            requires = "user",
+            help = "Read the proxy password from the first stdin line (requires --user)"
+        )]
+        password_stdin: bool,
+    },
 }
 
 /// `makara passwd` 的子命令。
@@ -286,12 +324,18 @@ pub fn run() -> myapikey_core::Result<()> {
         myapikey_core::log::init(&dirs.config_dir);
         if let Ok(cfg) = myapikey_core::config::AppConfig::load(&dirs) {
             myapikey_core::log::set_level(&cfg.log_level);
+            // 代理装载（D71）：任何命令的出网请求都经 net 工厂取此配置。
+            // 手改文件出现非法值时保持原值降级默认路径并留日志——命令本身
+            // 不因配置坏而中断（remote proxy 会给出修正入口）
+            if let Err(e) = myapikey_core::net::configure(cfg.proxy_url.as_deref()) {
+                myapikey_core::log::error("cli", &format!("proxy config ignored: {e}"));
+            }
         }
         myapikey_core::log::info("cli", "command started");
     }
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { repo } => commands::init(repo.as_deref()),
+        Command::Init { gist, token_stdin } => commands::init(gist.as_deref(), token_stdin),
         Command::Add {
             name,
             protocol,

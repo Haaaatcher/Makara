@@ -27,7 +27,12 @@ fd-lock = "4"
 # 无头 Linux 可用 --no-default-features 编译安装。
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 toml = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "socks"] }
+# url：GUI updater 代理需要该类型（tauri-plugin-updater 的 proxy(Url) 签名）；
+# reqwest 的传递依赖，无新增编译单元
+url = "2"
+# percent-encoding：代理 userinfo 解码（D73 net::split）——url 的传递依赖
+percent-encoding = "2"
 
 # cli 依赖
 clap = { version = "4", features = ["derive"] }
@@ -94,7 +99,7 @@ cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 # pedantic 中在本项目纯属噪声的项,显式放行
 # doc_markdown:为纯英文文档设计——本项目注释是中文(AGENTS 语言分层),
-# 混排的英文术语(client_id、api_key)不要求反引号
+# 混排的英文术语(api_key、base_url)不要求反引号
 doc_markdown = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"

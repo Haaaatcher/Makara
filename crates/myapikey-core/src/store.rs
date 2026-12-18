@@ -11,7 +11,7 @@ pub const VAULT_FILE: &str = "vault.mkv";
 /// 校验 base URL：仅 http/https 且主机非空。
 ///
 /// 这是**记录字段**的校验（api_key 之外另一件要手填的东西），与远端
-/// 地址校验（[`crate::remote::parse_github_repo`]）是两回事。
+/// 地址校验（[`crate::remote::parse_binding`]）是两回事。
 ///
 /// 宽松理由：base_url 是用户手填的标签性信息（协议、路径形态千差万
 /// 别——`/v1`、`/compatible-mode/v1`、`/api/anthropic`），mak 不做协议

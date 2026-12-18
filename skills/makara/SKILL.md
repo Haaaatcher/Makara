@@ -1,19 +1,18 @@
 ---
 name: makara
-description: Manage the user's AI API credentials (base_url + api_key) with the Makara CLI (`makara`) — an encrypted local vault that syncs through the user's own GitHub private repo. Use whenever the user asks to store, look up, check, copy, add, edit, or delete API keys or provider credentials, sync credentials across devices, or asks things like "which keys do I have", "is my OpenAI key still valid", or "put my Anthropic key into this config" — even when Makara is not mentioned by name.
+description: Manage the user's AI API credentials (base_url + api_key) with the Makara CLI (`makara`) — an encrypted local vault that syncs through the user's own GitHub secret gist. Use whenever the user asks to store, look up, check, copy, add, edit, or delete API keys or provider credentials, sync credentials across devices, or asks things like "which keys do I have", "is my OpenAI key still valid", or "put my Anthropic key into this config" — even when Makara is not mentioned by name.
 ---
 
 # Makara — AI API credential vault CLI
 
-`makara` stores AI API credentials as *records* (name, protocol label, base URL, API key, models, notes) in an encrypted vault (Argon2id + AES-256-GCM), optionally synced through the user's own GitHub private repo. After a one-time `makara init`, the passphrase is remembered in the system credential store, so day-to-day commands run without prompting.
+`makara` stores AI API credentials as *records* (name, protocol label, base URL, API key, models, notes) in an encrypted vault (Argon2id + AES-256-GCM), optionally synced through the user's own GitHub **secret gist**. After a one-time `makara init`, the passphrase is remembered in the system credential store, so day-to-day commands run without prompting.
 
 Protocol is a user-chosen label (OpenAI / Anthropic / any custom text) — never infer or normalize it; base URLs are stored as-is.
 
 ## Safety rules (read first)
 
 - **Full keys are never printed.** Every output masks keys (`sk-t...f456`) by design — terminal buffers, screenshots, and scrollback leak. Do not try to unmask, parse vault files, or grep the data directory to recover a key.
-- **The only sanctioned key exit is the clipboard.** To see or hand over a key, run `makara key <target>` and tell the user it is on the clipboard.
-- If a key must land inside a config file (only when the user explicitly asks for that exact file): run `makara key <target>`, read the clipboard in the same shell (`pbpaste` / PowerShell `Get-Clipboard` / `xclip -o -selection clipboard`), write it into the file, then remind the user to clear clipboard history. The CLI does not auto-clear the clipboard.
+- **Keys leave the vault through three channels only.** `makara key <target>` — the full key goes to the clipboard and is never printed (the CLI cannot auto-clear it; remind the user to clear clipboard history after pasting). `makara use` — writes a record into an AI tool's config at the user's explicit request (see "Apply credentials to a tool config"). `makara export` — plaintext file, explicit request only. Never read the clipboard and write a key into a file by hand: use `makara use` instead.
 - Passing `-k <key>` on the command line exposes the key in shell history and process lists. Fine on the user's own machine; flag it if history is shared or logged.
 - `makara export` writes **plaintext JSON** and asks twice before writing. Run it only on explicit request, never commit or sync the exported file, and delete it once used.
 - Never place keys or the passphrase into logs, commit messages, issue text, or error output.
@@ -71,11 +70,21 @@ Deletion is tombstone-based: the record stays deleted on every device after sync
 ```bash
 makara sync              # pull + merge + push
 makara status            # remote, unpushed changes, last sync, tombstone window, record count
-makara remote set <owner/repo>   # bind or rebind
+makara remote set <gist-url>     # bind or rebind (gist id or gist.github.com URL); prompts for the token, or reads it with --token-stdin
 makara remote unset      # unbind (local vault untouched)
 ```
 
 Sync merges by `updated_at` (newest wins) and applies tombstones, so records deleted on one device do not resurrect from another. Devices can diverge offline; `makara sync` reconciles.
+
+### Network proxy (when GitHub is unreachable)
+
+```bash
+makara remote proxy <URL>     # route ALL outbound traffic through a proxy; runs a connectivity test right after
+makara remote proxy           # show the current proxy (credentials masked)
+makara remote proxy --unset   # clear, back to direct
+```
+
+`<URL>` is `http` / `https` / `socks5` / `socks5h`, e.g. `http://127.0.0.1:7897` (Clash mixed port) or `socks5://127.0.0.1:10808`. It works **before `init`** — the machine that cannot reach GitHub is exactly the one that needs it set first. Authenticated proxies: append `--user <name>` and feed the password on stdin (`echo 'pw' | makara remote proxy <URL> --user <name> --password-stdin`); in an interactive terminal a hidden prompt appears instead — never pass the password as a command-line argument. Precedence: explicit setting > `HTTP(S)_PROXY` env vars > direct. The GUI shares the same setting.
 
 ## Passphrase and lock
 
@@ -86,11 +95,13 @@ Sync merges by `updated_at` (newest wins) and applies tombstones, so records del
 ## First-time setup on a new machine
 
 ```bash
-makara init              # interactive: optional GitHub device-flow auth, auto-creates a private repo, then sets the passphrase
-makara init <owner/repo> # skip the sync question
+makara init                       # interactive: choose sync or standalone; for sync, paste the gist URL and a GitHub token
+makara init <gist-url> --token-stdin   # non-interactive: gist via argument, token from the first stdin line
 ```
 
-Re-running `init` on an initialized machine is a safe merge-based re-bind; data is not lost. All devices must use the same passphrase.
+Sync needs two things the user creates on GitHub: a personal access token with the `gist` scope and a secret gist. Guides: token — https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens (quick create: https://github.com/settings/tokens/new?scopes=gist&description=Makara); gist — https://docs.github.com/en/get-started/writing-on-github/editing-and-sharing-content-with-gists/creating-gists (create: https://gist.github.com/). Never pass the token as a command-line argument or echo it to the terminal.
+
+Re-running `init` on an initialized machine is refused; to re-bind an initialized machine use `makara remote set <gist-url>` (the vault is untouched), then `makara sync`. All devices must use the same passphrase.
 
 ## Import / export
 
@@ -110,6 +121,9 @@ makara import <path>     # merge records from a previously exported JSON
 
 - `not initialized` → run `makara init` first.
 - `push failed` during sync → another device pushed new data; run `makara sync` once (auto-merge, then push).
-- GitHub device code expired → codes last 15 minutes; rerun the command.
-- Unbound after working before (standalone mode) → the GitHub token was lost or revoked; data is intact. `makara remote set <owner/repo>` restores the binding, sync reconciles.
+- `GitHub rejected the token (HTTP 401)` → the token was revoked or mistyped: create a new token with the `gist` scope and re-bind with `makara remote set <gist-url>`. `the token has no gist access` → the token lacks the `gist` scope.
+- Network timeouts / connection errors to GitHub (sync, auth, or update) → the machine likely needs a proxy for GitHub; set one with `makara remote proxy <URL>` (see above, works before `init`) and retry the failed command.
+- `403 rate limit exceeded` from an anonymous GitHub endpoint → the shared exit IP's hourly quota is spent; retry later, switch the proxy exit node, or `--unset` the proxy on networks that connect directly.
+- Unbound after working before (standalone mode) → the GitHub token was lost or revoked; data is intact. `makara remote set <gist-url>` with a fresh token restores the binding, sync reconciles.
+- First sync after upgrading fails with "not a sync gist address" → sync storage is now a secret gist (D74) and old repository bindings are not migrated. Data is safe in the local vault: re-bind with `makara remote set <gist-url>`, pasting a token, then `makara sync` — the local vault is uploaded as the new gist baseline.
 - Update check → `makara update` compares GitHub releases. **In an interactive terminal it upgrades in place automatically** (download → checksum → replace binary, effective next launch); in a non-interactive shell it only prints the direct download URL. On shared networks the anonymous rate limit may return 403 — retry later or download from the Releases page.

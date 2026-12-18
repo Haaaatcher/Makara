@@ -25,5 +25,6 @@ dist/
 *.key
 .zcode/
 
-# GitHub App client secret(内嵌构建用,永不入库)
+
+# 已废弃的 MakaraApp client secret（D75 起不再注入构建，文件仅本地留档，永不入库）
 client-secret.txt

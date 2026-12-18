@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! <config_dir>/
-//! ├── repo/              # 本地 git 仓库（从 init 起就是完整 git 仓库）
-//! │   └── vault.mkv      # 加密后的 vault（仓库中唯一的实质内容）
+//! ├── repo/              # vault 目录（目录名沿用 git 时代的历史命名，D25 起本地无 git）
+//! │   └── vault.mkv      # 加密后的 vault
 //! ├── config.toml        # 非敏感配置
 //! ├── check_cache.json   # key 校验结果缓存（本地专属，不参与同步）
 //! └── vault.lock         # 实例锁
@@ -30,7 +30,7 @@ use std::path::PathBuf;
 pub struct AppDirs {
     /// 配置根目录。
     pub config_dir: PathBuf,
-    /// 本地 git 仓库目录（`<config_dir>/repo`）。
+    /// vault 所在目录（`<config_dir>/repo`，目录名沿用 git 时代的历史命名）。
     pub repo_dir: PathBuf,
     /// 加密 vault 文件（`<repo_dir>/vault.mkv`）。
     pub vault_path: PathBuf,
@@ -96,7 +96,7 @@ impl AppDirs {
         Ok(())
     }
 
-    /// 判断本机是否已完成 `init`：以“git 仓库存在且 vault 文件存在”为准。
+    /// 判断本机是否已完成 `init`：以 vault 文件存在为准。
     ///
     /// config.toml / 缓存 / 锁文件不算初始化标志——它们可能在 init 之前就被
     /// 读取配置的路径触碰出来。

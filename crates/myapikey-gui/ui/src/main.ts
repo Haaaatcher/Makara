@@ -5,7 +5,7 @@
  * 界面层不包含任何加密/同步逻辑——全部经 bridge 调后端 command。
  */
 
-import { invoke, onAuthInvalid, onLocked, openFolderDialog, ProgressChannel, saveDialog } from "./bridge";
+import { invoke, onLocked, openFolderDialog, ProgressChannel, saveDialog } from "./bridge";
 
 // zxcvbn 懒加载实例（模块级缓存，首次评强度时才拉取）：语料 + 匹配器
 // 配置一次成型。动态 import 把 ~300KB 语料拆出主 chunk——改密码抽屉
@@ -31,20 +31,15 @@ async function ensureZxcvbnChecker(): Promise<ZxcvbnChecker> {
 // 与 Rust 侧对应的数据形状
 // ---------------------------------------------------------------------------
 
-/** GitHub 授权/安装诊断(后端 diagnose_github,2026-11-04 分步引导)。 */
+/** GitHub 授权诊断(后端 diagnose_github):只回答令牌是否仍被 GitHub
+ * 接受——D75 起失效的唯一出路是粘贴新令牌重新绑定。 */
 interface GhDiag {
-  /** 凭据库有 GitHub 令牌(device flow 授权完成过)。 */
+  /** 凭据库有 GitHub 同步令牌。 */
   authorized: boolean;
-  /** 令牌对 GET /user 有效(未过期/未被撤销)。 */
+  /** 令牌对 GET /user 有效(未被撤销)。 */
   tokenValid: boolean;
-  /** GitHub App 已安装(未安装 = 令牌对仓库无权)。 */
-  installed: boolean;
-  /** 未安装时的安装页 URL(引导直达)。 */
-  installUrl: string | null;
-  /** 已绑定远端仓库(单机模式不引导)。 */
+  /** 已绑定远端(单机模式无同步)。 */
   remoteBound: boolean;
-  /** 绑定仓库可访问;null = 未绑定或未安装,无从判断。 */
-  repoAccessible: boolean | null;
 }
 
 interface CheckView {
@@ -102,12 +97,17 @@ interface SettingsView {
   auto_lock_minutes: number;
   /** 文件日志级别(off/error/info/debug)——设置页可控,即时生效。 */
   log_level: string;
+  /** 网络代理地址(D71,http/https/socks5/socks5h)——不含 userinfo 的基础形态，留空 = 直连。 */
+  proxy_url: string | null;
+  /** 代理认证用户名(D73)——读为拆解回填，写 null = 不设置。 */
+  proxy_username: string | null;
+  /** 代理认证密码(D73)——后端组合进 proxy_url，不单独存储。 */
+  proxy_password: string | null;
 }
 
 type InitStage =
   | { stage: "done"; joined: boolean; records: number; refresh?: boolean }
-  | { stage: "device_code"; user_code: string; verification_uri: string }
-  | { stage: "probe_done"; has_data: boolean; repo: string };
+  | { stage: "probe_done"; has_data: boolean; gist: string };
 
 interface RecordInput {
   name: string;
@@ -222,27 +222,99 @@ function flagInvalid(input: HTMLInputElement | HTMLSelectElement): void {
  * （https/ssh/git/file…）或本地绝对路径（/ 、盘符、\\）放行，只拒
  * 裸域名笔误。
  */
-/** 与 core::remote::parse_github_repo 同接受集的前置校验（前端即时反馈，
- * 后端 set_remote 兜底）：github.com URL 或 owner/name 两段。2026-11-03
- * 修复：此前接受集含本地路径、缺 owner/name，裸仓库名被误拒——与后端
- * 实际接受集（只认 GitHub 形态）背离。 */
-function isValidRemoteUrl(t: string): boolean {
+/** 与 core::remote::parse_binding 的 Gist 分支同接受集的前置校验
+ * （前端即时反馈，后端 init/set 兜底）：gist id（≥8 位十六进制）或
+ * gist.github.com URL（末段含合法 id）。D74。 */
+function isValidGistTarget(t: string): boolean {
   const v = t
     .trim()
     .replace(/\/+$/, "")
     .replace(/(?:\.git)+$/, "");
   if (!v || /\s/.test(v)) return false;
-  const tail = v.startsWith("https://github.com/")
-    ? v.slice("https://github.com/".length)
-    : v.startsWith("http://github.com/")
-      ? v.slice("http://github.com/".length)
+  if (v.startsWith("git@") || (v.includes(":") && !v.startsWith("http"))) return false;
+  const tail = v.startsWith("https://gist.github.com/")
+    ? v.slice("https://gist.github.com/".length)
+    : v.startsWith("http://gist.github.com/")
+      ? v.slice("http://gist.github.com/".length)
       : v.includes("://")
-        ? null // 其他 scheme 后端同样不接受，整串当 owner/name 必败
+        ? null // 其他 scheme 后端不接受
         : v;
   if (tail === null || tail === "") return false;
-  if (tail.includes(":")) return false; // SSH 形态（git@…）与后端同拒绝
-  const parts = tail.split("/");
-  return parts.length === 2 && parts.every((p) => p !== "");
+  const looksLikeId = (seg: string) => seg.length >= 8 && /^[0-9a-fA-F]+$/.test(seg);
+  return tail.split("/").some((seg) => looksLikeId(seg));
+}
+
+/** 绑定指引链接（D75）：与 core::github 的同名常量同值——两份 GitHub
+ * 官方文档 + 两个直达新建页（新建令牌页已预勾 `gist` 权限）。 */
+const LINKS = {
+  tokenDoc:
+    "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens",
+  tokenNew: "https://github.com/settings/tokens/new?scopes=gist&description=Makara",
+  gistDoc:
+    "https://docs.github.com/en/get-started/writing-on-github/editing-and-sharing-content-with-gists/creating-gists",
+  gistNew: "https://gist.github.com/",
+} as const;
+
+/** 指向外部页面的按钮式链接：一律交系统浏览器（WebView 内导航会离开
+ * 应用）。`extra` 追加按钮类（如 btn-ghost 做次级动作）。 */
+function extBtn(text: string, url: string, extra = ""): HTMLAnchorElement {
+  const a = el("a", `btn btn-small ${extra}`.trim(), text);
+  a.href = url;
+  a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    void invoke("open_external", { url }).catch(() => {
+      window.open(url, "_blank");
+    });
+  });
+  return a;
+}
+
+/** 绑定输入组（D75）：两行序号步骤，行头即字段说明——「要准备什么」
+ * 与「粘贴什么」是同一件事，不分成框标题 + 指引 + 字段标签三层文字。
+ * 行头右侧是「查看指南」与直达新建按钮；`gistPrefill` 用于失效后重新
+ * 绑定（预填现有 gist 地址，通常只需换 Token）。Token 沿用密码框的
+ * 眼睛切换（与解锁密码框同一交互）。初始化页与设置页共用。 */
+function bindFields(gistPrefill = ""): {
+  root: HTMLDivElement;
+  token: HTMLInputElement;
+  gist: HTMLInputElement;
+} {
+  const root = el("div", "bind-form");
+  const rowHead = (num: number, text: string, scope: string, ...actions: HTMLAnchorElement[]): void => {
+    const row = el("div", "bind-row");
+    row.append(el("span", "bind-step-num", String(num)));
+    row.append(el("span", "bind-row-text", text));
+    if (scope) row.append(el("span", "bind-row-scope", scope));
+    row.append(...actions);
+    root.append(row);
+  };
+
+  const token = el("input", "input grow");
+  token.type = "password";
+  token.dataset.field = "bindToken";
+  token.autocomplete = "off";
+  rowHead(
+    1,
+    t("bindTokenRow"),
+    t("bindTokenScope"),
+    extBtn(t("viewGuide"), LINKS.tokenDoc, "btn-ghost"),
+    extBtn(t("bindCreateToken"), LINKS.tokenNew),
+  );
+  root.append(passField(token));
+
+  const gist = el("input", "input grow");
+  gist.placeholder = "https://gist.github.com/<you>/<gist-id>";
+  gist.dataset.field = "bindGist";
+  gist.value = gistPrefill;
+  rowHead(
+    2,
+    t("bindGistRow"),
+    "",
+    extBtn(t("viewGuide"), LINKS.gistDoc, "btn-ghost"),
+    extBtn(t("bindCreateGist"), LINKS.gistNew),
+  );
+  root.append(gist);
+  return { root, token, gist };
 }
 
 /** 品牌徽标（D70）：与应用图标同源的蓝 key 网络图形，透明底。 */
@@ -368,18 +440,14 @@ const STRINGS: Record<string, [string, string]> = {
   ],
   importedBackup: ["Pre-import snapshot: {0}", "导入前快照：{0}"],
   importedNone: ["File matches current records.", "文件与当前记录一致。"],
-  syncInstallFailed: [
-    "GitHub App is not installed — sync needs it. Follow the banner above.",
-    "GitHub App 未安装，同步需要它——按上方引导条操作。",
-  ],
   saving: ["Saving…", "正在保存…"],
   settings: ["Settings", "设置"],
   back: ["Back", "返回"],
-  // 初始化
-  initSubtitle: ["Set up this device. Choose how to create your sync repository.", "初始化本设备，选择同步仓库的创建方式。"],
+  // 初始化（D75：同步 = Token + Gist ID 由用户提供）
+  initSubtitle: ["Set up this device. Choose how to sync.", "初始化本设备，选择同步方式。"],
   confirmPass: ["Confirm passphrase", "确认解锁密码"],
-  modeGithub: ["GitHub, auto-create a private repo", "GitHub，自动创建私有仓库"],
-  modeRemote: ["Existing repository URL", "已有仓库地址"],
+  modeSync: ["Sync via GitHub gist", "通过 GitHub gist 同步"],
+  continueBtn: ["Continue", "继续"],
   modeSolo: ["Standalone", "单机使用"],
   initWarn: [
     "If you forget the passphrase, all data is unrecoverable. All devices must use the same passphrase.",
@@ -390,19 +458,6 @@ const STRINGS: Record<string, [string, string]> = {
   passMismatch: ["Passphrases do not match", "两次输入的解锁密码不一致"],
   passTooShort: ["At least 8 characters", "至少 8 个字符"],
   passTooLong: ["At most 128 characters", "至多 128 个字符"],
-  installNeededBanner: [
-    "GitHub App is not installed — repo sync unavailable.",
-    "GitHub App 尚未安装，仓库同步不可用。",
-  ],
-  installApp: ["Install GitHub App", "安装 GitHub App"],
-  // 已安装但安装范围不含当前绑定的同步仓库:装了≠装全,GitHub App 按
-  // 仓库授权,范围缺失时 Contents API 依旧 404(2026-11-04 用户实测:
-  // installed=true 使引导条消失,同步却仍 404,无任何提示)
-  installScopeBanner: [
-    "GitHub App is installed, but the sync repo is not in its repository access — sync unavailable.",
-    "GitHub App 已安装，但未包含同步仓库，同步不可用。",
-  ],
-  installScopeBtn: ["Adjust repository access", "调整仓库范围"],
   // 日志区（2026-11-05 用户需求:错误详情落日志,不进悬停/弹窗）
   logSection: ["Logs", "日志"],
   logLevel: ["Log level", "日志级别"],
@@ -417,23 +472,19 @@ const STRINGS: Record<string, [string, string]> = {
   strength1: ["Fair", "中"],
   strength2: ["Strong", "强"],
   strength3: ["Very strong", "极强"],
-  remoteRequired: ["Remote URL is required", "请填写仓库地址"],
+  remoteRequired: ["Gist URL is required", "请填写 gist 地址"],
   vaultCreated: ["Vault created", "保险库已创建"],
   joinedVaultPlain: ["Joined the existing vault", "已接入现有保险库"],
-  // 设备授权
-  githubAuth: ["Finish binding", "完成绑定"],
-  stepOpen: ["Open the page below in your browser", "在浏览器打开下方链接"],
-  stepEnter: ["Enter the code below", "在页面中输入下方代码"],
-  deviceNote: [
-    "Code copied to clipboard · expires in 15 minutes · this page continues automatically once you finish in the browser.",
-    "授权码已自动复制到剪贴板，15 分钟内有效；在浏览器完成后本页面会自动继续。",
-  ],
-  iAuthorized: ["I have authorized", "我已完成授权"],
-  retryAuth: ["Retry", "重试"],
-  copyCode: ["Copy code", "复制授权码"],
-  codeCopied: ["Code copied", "已复制授权码"],
-  waitingGithub: ["Waiting for GitHub…", "等待 GitHub 确认…"],
-  authFailedHint: ["Authorization failed, try again after authorizing in the browser.", "授权失败，请在浏览器完成授权后重试。"],
+  // 绑定表单（D75）：Token + Gist ID，上方是 GitHub 官方文档指引
+  viewGuide: ["View guide", "查看指南"],
+  bindTokenRow: ["GitHub token", "GitHub Token"],
+  bindTokenScope: ["(needs the gist scope)", "（需 gist 权限）"],
+  bindGistRow: ["Gist URL", "Gist 地址"],
+  bindCreateToken: ["Create token", "新建 Token"],
+  bindCreateGist: ["Create gist", "新建 gist"],
+  tokenRequired: ["Token is required", "请填写 Token"],
+  bindTitle: ["Bind gist", "绑定 gist"],
+  binding: ["Binding…", "正在绑定…"],
   // 主界面
   syncNow: ["Sync now", "立即同步"],
   checkAll: ["Check all", "检测全部"],
@@ -609,11 +660,9 @@ const STRINGS: Record<string, [string, string]> = {
   syncSection: ["Sync", "同步"],
   behaviorSection: ["Behavior", "行为"],
   appearanceSection: ["Appearance", "外观"],
-  remotePlaceholder: ["Remote repository URL", "远端仓库地址"],
-  repoLabel: ["Remote repository", "远端仓库"],
+  repoLabel: ["Sync gist", "同步 gist"],
   repoUnbound: ["Not bound", "未绑定"],
-  bindRepo: ["Bind repository", "绑定仓库"],
-  authorizeGithub: ["Bind repository", "绑定仓库"],
+  bindRepo: ["Bind gist", "绑定 gist"],
   passJoinTitle: [
     "Found an existing vault on the remote. Enter the passphrase to join it.",
     "发现已有保险库，输入解锁密码以接入。",
@@ -631,7 +680,6 @@ const STRINGS: Record<string, [string, string]> = {
   relMinutesAgo: ["{0} min ago", "{0} 分钟前"],
   relHoursAgo: ["{0} h ago", "{0} 小时前"],
   relDaysAgo: ["{0} d ago", "{0} 天前"],
-  reauthorizing: ["Finishing binding in the browser…", "正在浏览器中完成绑定…"],
   reAuthorized: ["Binding restored", "绑定已恢复"],
   joinedVault: ["Joined the vault · {0} records", "已接入保险库 · {0} 条记录"],
   daysUnit: ["days", "天"],
@@ -658,8 +706,8 @@ const STRINGS: Record<string, [string, string]> = {
   checkUpdate: ["Check for updates", "检查更新"],
   unbindGithub: ["Unbind GitHub", "解绑 GitHub"],
   unbindGithubConfirm: [
-    "Unbind the remote repo? The remote repo and vault data are untouched.",
-    "解绑远端仓库？远端仓库与保险库数据不受影响。",
+    "Unbind the sync gist? The gist and vault data are untouched.",
+    "解绑同步 gist？gist 与保险库数据不受影响。",
   ],
   unboundGithub: ["GitHub unbound.", "已解绑 GitHub。"],
   // 设置页 · 安全（改解锁密码，2026-11-03 补齐入口）
@@ -693,8 +741,8 @@ const STRINGS: Record<string, [string, string]> = {
   baseUrlRequired: ["Base URL must not be empty.", "Base URL 不能为空。"],
   apiKeyRequired: ["API key must not be empty.", "API key 不能为空。"],
   invalidRemote: [
-    "Expected owner/name or a github.com URL.",
-    "需为 owner/name 或 github.com 网址。",
+    "Expected a gist id or a gist.github.com URL.",
+    "需为 gist id 或 gist.github.com 网址。",
   ],
   protoCustomOpt: ["custom…", "自定义…"],
   newVersionAvail: ["Version {0} is available.", "新版本 {0} 可用。"],
@@ -704,6 +752,20 @@ const STRINGS: Record<string, [string, string]> = {
   ],
   upgradeRestart: ["Upgrade and restart", "升级并重启"],
   upgrading: ["Upgrading…", "正在升级…"],
+
+  // ---- 网络代理（D71）：不解释代理含义（简约六则：删可推断的） ----
+  networkSection: ["Network", "网络"],
+  proxyLabel: ["Network proxy", "网络代理"],
+  testConnection: ["Test connection", "测试连接"],
+  testingConnection: ["Testing…", "测试中…"],
+  proxyWorks: ["Proxy works (api.github.com, {0} ms)", "代理可用（api.github.com，{0} ms）"],
+  proxySaved: ["Proxy saved", "代理已保存"],
+  proxyCleared: ["Proxy cleared, connecting directly", "代理已清除，恢复直连"],
+
+  // ---- 代理认证（D73）----
+  proxyAuth: ["Authentication required", "需要认证"],
+  proxyUsername: ["Username", "用户名"],
+  proxyPassword: ["Password", "密码"],
 };
 
 /**
@@ -825,16 +887,13 @@ function toast(msg: string, ok = true): void {
 /**
  * GitHub 授权失效状态（2026-11-03）：同步/写路径撞认证错误且自动续期
  * 未救场时置位——主界面常驻引导条 + 顶栏 chip 变「授权已失效」，用户
- * 不必从一条转瞬即逝的错误 toast 里猜原因。重新授权成功（showDeviceCode
- * 的 done 分支）时清除。
+ * 不必从一条转瞬即逝的错误 toast 里猜原因。重新绑定成功（设置页绑定
+ * 表单提交）时清除。
  */
 let authInvalid = false;
 /** GitHub 授权/安装诊断结果(后端 diagnose_github,2026-11-04 分步引导):
  * 非空且检测到未完成步骤时,引导条按诊断渲染对应步骤与按钮。 */
 let authDiag: GhDiag | null = null;
-/** 设备授权轮询的代号:每次进入授权页(或重试)递增——旧码 poll 的迟到
- * 结果凭代号丢弃,避免污染新码页面(2026-11-04 卡死修复配套)。 */
-let devicePollSeq = 0;
 
 /** 与 core::sync::is_auth_error 同规则的 TS 镜像（前端置位判断用）。 */
 function isAuthError(msg: string): boolean {
@@ -848,12 +907,10 @@ function isAuthError(msg: string): boolean {
 
 /** 同步/写失败的用户可感知错误(2026-11-06 用户需求:令牌/刷新是
  * App 内部的事,用户不应感知):授权类 -> 一句人话指路重新授权;
- * 仓库不可见 -> 指路安装引导;其余(网络等)原样透出。完整技术链
+ * 其余(网络、gist 被删等,后端消息已自解释)原样透出。完整技术链
  * 一律落文件日志,不进界面。 */
 function syncUserError(msg: string): string {
   if (isAuthError(msg)) return t('syncStandaloneHint');
-  if (msg.includes('HTTP 404') || msg.includes('not installed'))
-    return t('syncInstallFailed');
   return msg;
 }
 
@@ -866,36 +923,12 @@ function bindingBroken(): boolean {
   return d !== null && d.remoteBound && (!d.authorized || !d.tokenValid);
 }
 
-/** 授权失效置位：立即填充主界面的引导条与顶栏 chip（主界面可见时），
- * 并触发一次诊断刷新(网络探测,异步回来后引导条按最新状态重渲染)。
- * 错误详情不进界面——完整原因已由后端落文件日志(2026-11-05 用户
- * 反馈:悬停/弹窗输出详情是坏习惯,排查走日志)。 */
-function markAuthInvalid(suggestInstall = false): void {
-  if (suggestInstall) {
-    // 404(仓库不可见)≠ 授权失效:令牌失效时 GitHub 回 401,走不到这里;
-    // 对 GitHub App 这意味着「未安装/未含此仓」。合成安装语义诊断并立即
-    // 渲染安装引导,**不置 authInvalid**——置了会把引导条顶进「授权已
-    // 失效」分支,把用户推进重授权死循环(2026-11-04 状态错显实测)。
-    // 异步诊断回来后按真实状态修正(含后端 install_url)。
-    authDiag = {
-      authorized: true,
-      tokenValid: true,
-      installed: false,
-      // URL 不在此硬编码(2026-11-05 审查可选 C):slug 单一来源是 core
-      // 的 APP_SLUG 配置,点击按钮时经 github_install_url 命令懒取。
-      // 曾误写 myapikey:软件把用户带到无关 App 的安装页(2026-11-04 实测)
-      installUrl: null,
-      remoteBound: true,
-      repoAccessible: null,
-    };
-    const slot = document.querySelector<HTMLElement>(".auth-banner-slot");
-    if (slot) renderAuthBanner(slot);
-    void refreshAuthDiag();
-    return;
-  }
-  // 绑定失效折叠为未绑定(2026-11-10 用户拍板):不渲染失效引导条、
-  // 不显示失效字样——置位内部判定供设置页折叠渲染,chip 显示单机,
-  // 诊断刷新后各界面自然按未绑定呈现
+/** 授权失效置位：绑定失效折叠为未绑定(2026-11-10 用户拍板)——置位
+ * 内部判定供设置页折叠渲染,chip 显示单机,诊断刷新后各界面自然按
+ * 未绑定呈现。令牌失效的出路只有设置页「绑定 gist」表单(粘贴新令牌)。
+ * 错误详情不进界面——完整原因已
+ * 由后端落文件日志(2026-11-05 用户反馈:排查走日志)。 */
+function markAuthInvalid(): void {
   authInvalid = true;
   const chip = document.querySelector(".chip-remote");
   if (chip) {
@@ -905,117 +938,12 @@ function markAuthInvalid(suggestInstall = false): void {
   void refreshAuthDiag();
 }
 
-/** 拉取授权/安装诊断并重渲染引导条(boot 与失效置位时调用)。 */
+/** 拉取授权诊断(boot 与失效置位时调用)：仅供设置页绑定折叠判定
+ * (bindingBroken)使用。诊断失败保留旧诊断——网络抖动不该清空
+ * 已确立的状态(2026-11-04 用户实测的保留理由)。 */
 async function refreshAuthDiag(): Promise<void> {
-  // 诊断失败保留旧诊断:网络抖动不该把已确立的引导条清空
-  // (2026-11-04 用户实测「引导条与 toast 一同消失」的场景之一)
   const d = await invoke<GhDiag>("diagnose_github").catch(() => null);
   if (d !== null) authDiag = d;
-  const slot = document.querySelector<HTMLElement>(".auth-banner-slot");
-  if (slot) renderAuthBanner(slot);
-}
-
-/** 按当前状态渲染引导条(空 = 正常,无引导条)。绑定失效已折叠为未绑定
- * (2026-11-10 用户拍板),不再有失效引导条;剩余两态均为 GitHub App
- * 安装语义——needInstall(令牌有效,未安装 **或安装范围不含同步仓库**)
- * → 安装/调整范围按钮。GitHub App 按仓库授权,「已安装」≠「装全」:
- * 范围缺失时 Contents API 依旧 404(2026-11-04 用户实测)。 */
-function renderAuthBanner(slot: HTMLElement): void {
-  slot.replaceChildren();
-  const diag = authDiag;
-  // 绑定失效折叠为未绑定(2026-11-10 用户拍板):失效引导条已删——
-  // 用户只见绑定与未绑定两态。剩余引导条均为 GitHub App 安装语义
-  // (未安装/范围缺失),与绑定状态无关
-  const needInstall =
-    diag !== null &&
-    diag.authorized &&
-    diag.tokenValid &&
-    diag.remoteBound &&
-    (!diag.installed || diag.repoAccessible === false);
-  if (!needInstall) return;
-  const banner = el("div", "auth-banner");
-  const textWrap = el("div", "auth-banner-text-wrap");
-  // 错误详情不进界面(title 悬停已废除,2026-11-05):完整错误链由后端
-  // 统一落文件日志,设置页可开日志文件夹
-  // scopeGap = 已安装但仓库范围不含同步仓库:按钮改指安装配置页
-  // (installations 列表页,Configure 里调整 Repository access)
-  const scopeGap = diag.installed === true;
-  textWrap.append(
-    el("span", "", scopeGap ? t("installScopeBanner") : t("installNeededBanner")),
-  );
-  banner.append(textWrap);
-  const actions = el("div", "auth-banner-actions");
-  const installBtn = el(
-    "button",
-    "btn btn-small btn-primary",
-    scopeGap ? t("installScopeBtn") : t("installApp"),
-  );
-  installBtn.type = "button";
-  installBtn.addEventListener("click", () => {
-    // URL 懒取(2026-11-05 审查可选 C):诊断里没有时向 core 要——
-    // slug 单一来源,前端永不硬编码
-    void (async () => {
-      let url = authDiag?.installUrl ?? "";
-      if (!url) {
-        url = await invoke<string>("github_install_url").catch(() => "");
-      }
-      if (!url) return;
-      // 安装配置页 = 去掉安装页 URL 尾部的 /new
-      if (scopeGap) url = url.replace(/\/new$/, "");
-      void invoke("open_external", { url }).catch(() => {
-        window.open(url, "_blank");
-      });
-      // 打开安装/配置页后自动检测:用户装好或调完范围 → 引导条自动
-      // 消失,全程无需回应用里手动刷新
-      startInstallWatch();
-    })();
-  });
-  actions.append(installBtn);
-  banner.append(actions);
-  slot.append(banner);
-}
-/** 安装/配置完成检测轮询(installWatchTimer):用户打开安装或配置页后
- * 每 5 秒复查一次诊断,恢复健康(已安装**且**范围含同步仓库)即引导条
- * 消失。已安装但范围缺失时继续轮询——用户调完 Repository access 后
- * 引导条自动撤下,无需手动刷新。诊断失败(网络抖动)静默跳过本轮,
- * 下轮继续;计时器未启动时不重复启动。
- * 有总时长上限(INSTALL_WATCH_MAX_MS):这是「打开安装页后的伴随检测」,
- * 不是常驻服务——上限到了自动停,用户再次点按钮即重启(2026-11-05
- * 审查可选 A)。 */
-let installWatchTimer: number | null = null;
-let installWatchStartedAt = 0;
-const INSTALL_WATCH_MAX_MS = 10 * 60 * 1000;
-
-function startInstallWatch(): void {
-  if (installWatchTimer !== null) return;
-  installWatchStartedAt = Date.now();
-  installWatchTimer = window.setInterval(async () => {
-    if (Date.now() - installWatchStartedAt > INSTALL_WATCH_MAX_MS) {
-      if (installWatchTimer !== null) {
-        clearInterval(installWatchTimer);
-        installWatchTimer = null;
-      }
-      return;
-    }
-    try {
-      const d = await invoke<GhDiag>("diagnose_github");
-      authDiag = d;
-      const slot = document.querySelector<HTMLElement>(".auth-banner-slot");
-      if (slot) renderAuthBanner(slot);
-      const unhealthy =
-        authDiag !== null &&
-        authDiag.authorized &&
-        authDiag.tokenValid &&
-        authDiag.remoteBound &&
-        (!authDiag.installed || authDiag.repoAccessible === false);
-      if (!unhealthy && installWatchTimer !== null) {
-        clearInterval(installWatchTimer);
-        installWatchTimer = null;
-      }
-    } catch {
-      // 网络抖动静默跳过本轮
-    }
-  }, 5000);
 }
 
 /**
@@ -1067,9 +995,6 @@ async function boot(): Promise<void> {
     renderUnlock(true);
     toast(t("autoLocked"));
   });
-  // 启动期主动续期失败(后端线程发出):置失效态——进入主界面后
-  // 引导条 + chip 立即可见,不必等用户点同步撞 401(2026-11-03 需求 2)
-  void onAuthInvalid(() => markAuthInvalid());
   const st = await invoke<GuiState>("gui_state");
   keychainHintVisible = await invoke<boolean>("keychain_hint");
   if (!st.initialized) renderInit();
@@ -1087,8 +1012,7 @@ async function boot(): Promise<void> {
     // 的解锁页（此时 keychainHintVisible 已就绪，引导面板可见）。
     if (remembered && (await invoke<boolean>("unlock_remembered"))) renderMain();
   }
-  // 启动诊断(2026-11-04 分步引导):令牌失效/App 未安装时引导条立即
-  // 呈现,不必等用户点同步撞错。单机(未绑定远端)时诊断返回不引导
+  // 启动诊断:令牌已失效时设置页直接按未绑定呈现,不必等用户点同步撞错
   void refreshAuthDiag();
 }
 
@@ -1484,7 +1408,7 @@ function hideTip(): void {
 
 
 /** 初始化页同步方式的跨重建记忆（自绘下拉不参与 data-field 快照）。 */
-let initModePref = "github";
+let initModePref = "sync";
 
 function renderInit(): void {
   // 语言切换会经 langToggle 重新走本函数：先把已填内容快照下来，重建后回填
@@ -1498,57 +1422,51 @@ function renderInit(): void {
   card.append(brand);
   card.append(el("p", "muted", t("initSubtitle")));
 
-  // 密码不在本页：先选同步方式 → 探测远端 → 按远端状态显示对应密码表单。
+  // 密码不在本页：先选同步方式 →（同步模式）填 Token 与 gist 并校验 →
+  // 探测远端 → 按远端状态显示对应密码表单。
   // 语言切换整页重建：mode 初值从模块级偏好恢复（自绘下拉没有
-  // data-field，snapshotFields 抓不到——审查修复 M1：原注释声称的
-  // "从快照恢复"是死路，每次重建都重置回 github）
+  // data-field，snapshotFields 抓不到）
   const mode = makeSelect(
     [
-      { value: "github", label: t("modeGithub") },
-      { value: "remote", label: t("modeRemote") },
+      { value: "sync", label: t("modeSync") },
       { value: "solo", label: t("modeSolo") },
     ],
     initModePref,
     (v) => {
       initModePref = v;
-      syncRemote(v);
+      syncFields(v);
     },
   );
-  const remoteUrl = el("input", "input");
-  remoteUrl.type = "url";
-  remoteUrl.placeholder = "https://github.com/<you>/<repo>.git";
-  remoteUrl.dataset.field = "remoteUrl";
-  // 回填可能改变 mode 的选中项，可见性同步必须可重复调用（不能只在 change 事件里做）
-  function syncRemote(v: string): void {
-    remoteUrl.style.display = v === "remote" ? "" : "none";
+  // 同步模式才需要 Token 与 gist（D75：两样都由用户提供）
+  const fields = bindFields();
+  function syncFields(v: string): void {
+    fields.root.style.display = v === "sync" ? "" : "none";
   }
-  syncRemote(mode.value);
+  syncFields(mode.value);
 
-  const warn = el("p", "warn", t("initWarn"));
-  const btn = el("button", "btn btn-primary", t("createVault"));
+  const btn = el("button", "btn btn-primary", t("continueBtn"));
 
   async function doInit(): Promise<void> {
-    if (mode.value === "remote") {
-      if (!remoteUrl.value.trim()) {
-        toast(t("remoteRequired"), false);
+    const isSync = mode.value === "sync";
+    if (isSync) {
+      if (!fields.token.value.trim()) {
+        fieldError(fields.token, t("tokenRequired"));
         return;
       }
-      if (!isValidRemoteUrl(remoteUrl.value)) {
-        fieldError(remoteUrl, t("invalidRemote"));
+      if (!fields.gist.value.trim()) {
+        fieldError(fields.gist, t("remoteRequired"));
+        return;
+      }
+      if (!isValidGistTarget(fields.gist.value)) {
+        fieldError(fields.gist, t("invalidRemote"));
         return;
       }
     }
     try {
       const stage = await invoke<InitStage>("init_start", {
-        remote: mode.value === "remote" ? remoteUrl.value.trim() : null,
-        githubRepo: mode.value === "github" ? "myapikey-vault" : null,
+        remote: isSync ? fields.gist.value.trim() : null,
+        token: isSync ? fields.token.value.trim() : null,
       });
-      if (stage.stage === "device_code") {
-        showDeviceCode(stage.user_code, stage.verification_uri, () =>
-          void renderInit(),
-        );
-        return;
-      }
       if (stage.stage === "probe_done") {
         renderPassphrase(stage.has_data);
         return;
@@ -1559,18 +1477,14 @@ function renderInit(): void {
       toast(syncUserError(String(e)), false);
     }
   }
-  // withBusy 负责禁用与等待文案（建仓 + 探测需要一两秒）
+  // withBusy 负责禁用与等待文案（令牌与 gist 校验 + 远端探测要一两秒）
   btn.addEventListener("click", () => void withBusy(btn, t("creating"), doInit));
-  remoteUrl.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") btn.click();
-  });
-
-  card.append(mode.root, remoteUrl, warn, btn);
+  card.append(mode.root, fields.root, btn);
   wrap.append(card);
   $app.append(wrap);
   restoreFields(keep);
-  // 回填后 mode 可能已是 remote：补一次同步，让远端地址框保持可见
-  syncRemote(mode.value);
+  // 回填后 mode 可能已变：补一次同步，让 Token/gist 输入组的可见性跟上
+  syncFields(mode.value);
 }
 
 /** 初始化第二页：解锁密码表单。语义由远端状态决定——
@@ -1650,185 +1564,6 @@ function renderPassphrase(hasData: boolean): void {
   restoreFields(keep);
   // 回填的密码不触发 input 事件，强度条要手动对齐
   meter?.sync();
-}
-
-/**
- * 设备授权轮询的单例句柄：页面挂载即开始后台轮询，整页重建（语言切换）
- * 复用同一 in-flight 请求——后端 poll 会一次性消费 device code，并发
- * 第二个轮询只会空转到码过期。settle（成功或失败）后置空，允许重试。
- */
-/**
- * 设备授权轮询（按 device code 键控，2026-11-04 重构）：同一码复用同一
- * in-flight 请求（后端 poll 一次性消费 device code，同码并发必有一个
- * 空转到码过期）；不同码各自独立——「重新授权」发新码后，旧码的 poll
- * 留在原地自然结束（expired_token），不再阻塞新码的轮询（原单例实现
- * 让新码永远无人轮询，重新授权+返回场景必然卡死，用户真机命中）。
- */
-const devicePolls = new Map<string, Promise<InitStage>>();
-
-function ensureDevicePoll(code: string): Promise<InitStage> {
-  let p = devicePolls.get(code);
-  if (!p) {
-    p = invoke<InitStage>("init_device_authorized").finally(() => {
-      devicePolls.delete(code);
-    });
-    devicePolls.set(code, p);
-  }
-  return p;
-}
-
-function showDeviceCode(code: string, uri: string, onBack?: () => void): void {
-  $app.replaceChildren();
-  const wrap = el("div", "center-wrap");
-  const card = el("div", "card init-card");
-  const headRow = el("div", "device-head");
-  headRow.append(el("h2", "", t("githubAuth")), langToggle(() => showDeviceCode(code, uri, onBack)));
-  card.append(headRow);
-  // 返回入口(2026-11-04 用户要求「所有界面必须能正常返回」):授权页
-  // 此前是死胡同,想放弃授权只能重启。返回只切 UI,后台轮询继续——
-  // 若期间授权完成,apply 的自动流转照常接管(完成是用户主动发起的
-  // 流程,完成即切走属合理)。按钮钉在页面最左上角(用户指定的位置),
-  // 不随卡片布局走;不传 onBack(理论上不存在)则不渲染
-  if (onBack) {
-    const backBtn = el("button", "btn btn-small btn-ghost device-back", t("back"));
-    backBtn.type = "button";
-    backBtn.prepend(icon("back"));
-    backBtn.addEventListener("click", onBack);
-    $app.append(backBtn);
-  }
-  // 步骤用自定义编号结构（D32 配套微调）：链接行要插在步骤 1 与步骤 2
-  // 之间（「下方链接」紧随步骤 1 文本），ol 的自动序号做不到中间插行
-  const steps = el("div", "steps");
-  steps.append(
-    el("div", "step-line", t("stepOpen")),
-  );
-  const link = el("a", "link", uri);
-  link.href = uri;
-  link.target = "_blank";
-  // WebView 内点链接会离开应用——改走系统浏览器
-  link.addEventListener("click", (ev) => {
-    ev.preventDefault();
-    void invoke("open_external", { url: uri }).catch(() => {
-      window.open(uri, "_blank");
-    });
-  });
-  // 链接独立成行放在步骤下方（2026-11-04 修复：原为行内拼接在步骤 1
-  // 尾部，文案「打开下方链接」与实际位置不符）；步进 2 的「下方代码」
-  // 同理由紧随其后的授权码大字框承接
-  const linkRow = el("div", "device-link-row");
-  linkRow.append(link);
-  steps.append(linkRow);
-  steps.append(el("div", "step-line", t("stepEnter")));
-  // 授权码行：大字框 + 行内复制按钮（2026-10-25 需求；码 15 分钟有效，
-  // 非长期敏感值，复制后不做延时清除）
-  const codeEl = el("div", "device-code", code);
-  const copyCode = el("button", "btn btn-icon btn-inline");
-  copyCode.dataset.tip = t("copyCode");
-  copyCode.setAttribute("aria-label", t("copyCode"));
-  copyCode.append(icon("copy"));
-  copyCode.addEventListener("click", () =>
-    void withBusy(copyCode, t("copying"), async () => {
-      try {
-        await invoke("copy_text", { text: code });
-        toast(t("codeCopied"));
-      } catch (e) {
-        toast(syncUserError(String(e)), false);
-      }
-    }),
-  );
-  const codeRow = el("div", "code-row");
-  codeRow.append(codeEl, copyCode);
-  const note = el("p", "muted", t("deviceNote"));
-  const btn = el("button", "btn btn-primary", t("iAuthorized"));
-  const status = el("p", "muted", "");
-  card.append(steps, codeRow, note, btn, status);
-  wrap.append(card);
-  $app.append(wrap);
-
-  // 授权码进页即自动复制（2026-10-31 需求）：默认行为静默执行、不 toast，
-  // 复制按钮保留（重复制/自动复制失败时的手动兜底）
-  void invoke("copy_text", { text: code }).catch(() => {});
-
-  // 授权完成自动识别（2026-10-31 需求）：页面挂载即开始后台轮询，拿到
-  // 令牌自动走后续渲染；「我已完成授权」按钮保留为失败后的手动重试入口。
-  // 轮询挂在模块级单例上——语言切换等整页重建复用同一 in-flight 请求，
-  // 避免重复起轮询（后端 poll 一次性消费 device code，并发轮询必有一个
-  // 空转到码过期）
-  // 代守卫:重新授权发新码后,旧码 poll 的迟到结果不再污染新码页面
-  const gen = ++devicePollSeq;
-  const apply = (stage: InitStage): void => {
-    if (stage.stage === "done") {
-      // 新凭据已入库：授权失效引导条与 chip 就此恢复（无论失效因何而起，
-      // 重新授权成功即视为恢复）
-      authInvalid = false;
-      // refresh = 已初始化机器的授权刷新（token 失效自愈），vault 未动
-      toast(stage.refresh ? t("reAuthorized") : stage.joined ? t("joinedVault", stage.records) : t("vaultCreated"));
-      if (stage.refresh) {
-        // 重新授权只恢复绑定、不对账（解绑时同步记账已清，chips 会显示
-        // never）——授权成功后自动补一次同步把状态带回"已同步"；
-        // 失败不掩盖授权成功，警告后用户可手动点同步（2026-10-31）
-        void invoke("sync_now")
-          .catch((e) => toast(String(e), false))
-          .finally(() => void renderMain());
-      } else {
-        void renderMain();
-      }
-    }
-    if (stage.stage === "probe_done") {
-      // 新初始化：token 已入库且远端已探测——按 has_data 进入对应
-      // 语义的密码表单
-      renderPassphrase(stage.has_data);
-    }
-  };
-  const wait = (): void => {
-    btn.disabled = true;
-    btn.textContent = t("waitingGithub");
-    ensureDevicePoll(code)
-      .then((stage) => {
-        // 旧码 poll 的迟到结果丢弃(页面已是新码)
-        if (gen !== devicePollSeq) return;
-        apply(stage);
-      })
-      .catch((e) => {
-        if (gen !== devicePollSeq) return;
-        toast(syncUserError(String(e)), false);
-        // 轮询拿到令牌后令牌即已入库；报错也可能发生在**后续步骤**（建仓/
-        // 远端探测）。此时「请在浏览器完成授权后重试」是死胡同：授权并没
-        // 有失败，重试只会撞同一个错（2026-11-04 用户建仓 403 实测：App
-        // 未安装 → 授权成功但建仓被拒，页面却引导用户无限重试授权）。
-        // 用诊断区分两种情况：
-        // - 令牌有效 → 视作授权已成功，回到原界面，由引导条按诊断接管
-        //   （未安装则渲染安装引导）；
-        // - 令牌无效 → 才是真授权失败，留在本页等待重试。
-        void invoke<GhDiag>("diagnose_github")
-          .then((d) => {
-            if (gen !== devicePollSeq) return;
-            if (d.authorized && d.tokenValid) {
-              authInvalid = false;
-              authDiag = d;
-              if (onBack) onBack();
-              else void renderMain();
-            } else {
-              status.textContent = t("authFailedHint");
-              btn.disabled = false;
-              btn.textContent = t("retryAuth");
-            }
-          })
-          .catch(() => {
-            // 诊断失败（网络抖动）：退回原「授权失败重试」文案，不静默
-            if (gen !== devicePollSeq) return;
-            status.textContent = t("authFailedHint");
-            btn.disabled = false;
-            btn.textContent = t("retryAuth");
-          });
-      });
-  };
-  btn.addEventListener("click", () => {
-    // 同码轮询进行中点击无新动作；失败后点击 = 重试
-    if (devicePolls.has(code)) return;
-    wait();
-  });
-  wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,12 +1846,9 @@ async function renderMain(): Promise<void> {
   toolbar.append(searchWrap, addBtn);
 
   const list = el("div", "record-list");
-  // 授权失效引导条插槽（2026-11-03）：常驻占位，authInvalid 时填充——
-  // 同步/写路径撞认证错误后用户看到的不是转瞬即逝的 toast，而是
-  // 持久的「授权已失效 → 重新授权」引导
-  const authSlot = el("div", "auth-banner-slot");
-  renderAuthBanner(authSlot);
-  shell.append(top, toolbar, authSlot, list);
+  // 授权失效引导条已随 GitHub App 机制移除（D74）：绑定失效折叠为
+  // 未绑定，重新授权走设置页绑定流程
+  shell.append(top, toolbar, list);
   $app.append(shell);
 
   function renderList(): void {
@@ -2298,15 +2030,11 @@ async function renderMain(): Promise<void> {
             toast(t("deleted", r.name));
             await refresh();
           } catch (e) {
-            if (isAuthError(String(e))) {
-          markAuthInvalid();
-        } else if (/\bHTTP 404\b|not installed/.test(String(e))) {
-          // 404(仓库不可见):合成「未安装」诊断,引导条立即渲染安装
-          // 引导,不等异步诊断(2026-11-04 卸载后同步实测)。**只有 404
-          // 进此分支**——旧写法 else 吞一切,绑定失效串曾落此处又被
-          // 真实诊断顶掉,引导条消失(2026-11-10 用户实测)
-          markAuthInvalid(true);
-        }
+            // 认证失效或绑定远端不可见（gist 被删/无权）都折叠为未绑定
+            // （D74：安装语义分支随 GitHub App 机制移除）
+            if (isAuthError(String(e)) || /\bHTTP 404\b/.test(String(e))) {
+              markAuthInvalid();
+            }
             toast(syncUserError(String(e)), false);
           }
         });
@@ -2368,15 +2096,9 @@ async function renderMain(): Promise<void> {
         toast(fmtSyncResult(v), !v.push_error);
         await refresh();
       } catch (e) {
-        // 认证失败且续期未救场 → 置授权失效态（引导条 + chip）
-        if (isAuthError(String(e))) {
+        // 认证失效或绑定远端不可见（gist 被删/无权）都折叠为未绑定
+        if (isAuthError(String(e)) || /\bHTTP 404\b/.test(String(e))) {
           markAuthInvalid();
-        } else if (/\bHTTP 404\b|not installed/.test(String(e))) {
-          // 404(仓库不可见):合成「未安装」诊断,引导条立即渲染安装
-          // 引导,不等异步诊断(2026-11-04 卸载后同步实测)。**只有 404
-          // 进此分支**——旧写法 else 吞一切,绑定失效串曾落此处又被
-          // 真实诊断顶掉,引导条消失(2026-11-10 用户实测)
-          markAuthInvalid(true);
         }
         toast(syncUserError(String(e)), false);
       }
@@ -2499,14 +2221,9 @@ function openPassDrawer(remoteBound: boolean): void {
         toast(t("passChanged"));
         overlay.remove();
       } catch (e) {
-        if (isAuthError(String(e))) {
+        // 认证失效或绑定远端不可见（gist 被删/无权）都折叠为未绑定
+        if (isAuthError(String(e)) || /\bHTTP 404\b/.test(String(e))) {
           markAuthInvalid();
-        } else if (/\bHTTP 404\b|not installed/.test(String(e))) {
-          // 404(仓库不可见):合成「未安装」诊断,引导条立即渲染安装
-          // 引导,不等异步诊断(2026-11-04 卸载后同步实测)。**只有 404
-          // 进此分支**——旧写法 else 吞一切,绑定失效串曾落此处又被
-          // 真实诊断顶掉,引导条消失(2026-11-10 用户实测)
-          markAuthInvalid(true);
         }
         errBox.textContent = syncUserError(String(e));
         errBox.classList.remove("hidden");
@@ -3241,15 +2958,10 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
       overlay.remove();
       await onSaved();
     } catch (e) {
-      if (isAuthError(String(e))) {
-          markAuthInvalid();
-        } else if (/\bHTTP 404\b|not installed/.test(String(e))) {
-          // 404(仓库不可见):合成「未安装」诊断,引导条立即渲染安装
-          // 引导,不等异步诊断(2026-11-04 卸载后同步实测)。**只有 404
-          // 进此分支**——旧写法 else 吞一切,绑定失效串曾落此处又被
-          // 真实诊断顶掉,引导条消失(2026-11-10 用户实测)
-          markAuthInvalid(true);
-        }
+      // 认证失效或绑定远端不可见（gist 被删/无权）都折叠为未绑定
+      if (isAuthError(String(e)) || /\bHTTP 404\b/.test(String(e))) {
+        markAuthInvalid();
+      }
       errBox.textContent = syncUserError(String(e));
       errBox.classList.remove("hidden");
     }
@@ -3351,6 +3063,68 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
 // 设置页
 // ---------------------------------------------------------------------------
 
+/** 设置页的绑定表单（D75）：Token + Gist ID 由用户提供。首次绑定与
+ * 失效后重新绑定共用——后者预填现有 gist 地址。提交后后端即完成一次
+ * 对账。布局沿用 app 的卡片语言（居中卡片 + 全宽主按钮，与初始化页
+ * 同族）；topbar 保留设置子页的返回惯例，页头图标用 key（内容是
+ * Token），不再是设置的齿轮。 */
+async function renderBind(onBack: () => Promise<void>, gistPrefill: string): Promise<void> {
+  const keep = snapshotFields();
+  $app.replaceChildren();
+  const shell = el("div", "shell settings-shell");
+  const top = el("div", "topbar");
+  const back = el("button", "btn btn-small", t("back"));
+  back.prepend(icon("back"));
+  back.addEventListener("click", () => void onBack());
+  const brand = el("div", "topbar-brand");
+  brand.append(icon("key"), el("span", "brand", t("bindTitle")));
+  top.append(brand, back);
+
+  const wrap = el("div", "bind-wrap");
+  const card = el("div", "card bind-card");
+const fields = bindFields(gistPrefill);
+  const errBox = el("p", "warn hidden");
+  const btn = el("button", "btn btn-primary", t("bindRepo"));
+
+  async function submit(): Promise<void> {
+    const token = fields.token.value.trim();
+    const gist = fields.gist.value.trim();
+    if (!token) {
+      fieldError(fields.token, t("tokenRequired"));
+      return;
+    }
+    if (!gist) {
+      fieldError(fields.gist, t("remoteRequired"));
+      return;
+    }
+    if (!isValidGistTarget(gist)) {
+      fieldError(fields.gist, t("invalidRemote"));
+      return;
+    }
+    try {
+      await invoke<InitStage>("bind_github", { token, gist });
+      // 新令牌已入库：失效态与旧诊断就此清除，各界面按已绑定呈现
+      authInvalid = false;
+      authDiag = null;
+      toast(t("reAuthorized"));
+      // 对账已在后端完成；补一次同步把状态标签带回「已同步」。失败不
+      // 掩盖绑定成功——警告后用户可手动点同步
+      await invoke("sync_now").catch((e) => toast(syncUserError(String(e)), false));
+      void refreshAuthDiag();
+      await renderMain();
+    } catch (e) {
+      errBox.textContent = syncUserError(String(e));
+      errBox.classList.remove("hidden");
+    }
+  }
+  btn.addEventListener("click", () => void withBusy(btn, t("binding"), submit));
+  card.append(fields.root, errBox, btn);
+  wrap.append(card);
+  shell.append(top, wrap);
+  $app.append(shell);
+  restoreFields(keep);
+}
+
 async function renderSettings(
   onBack: () => Promise<void>,
   keepEdits = true,
@@ -3381,21 +3155,18 @@ async function renderSettings(
   const h2Sync = el("h2", "", t("syncSection"));
   // ---- 远端绑定(2026-11-10 重设计):状态与操作分离,不再有
   // 「空 = 单机」的魔法输入框——空值有歧义(没填?故意清空?),且解绑
-  // 这种敏感操作不该用清空文本承载。已绑定:只读展示仓库 + 「解绑」
-  // (清授权+解绑,回单机);未绑定:「绑定仓库」按钮 → 展开输入表单。
-  // 两步(解绑→绑定)与旧一步改绑等价:下次同步走保险合并,数据无损。
-  // 重新授权的入口仍只有主界面失效引导条(2026-11-09 定调)。
+  // 这种敏感操作不该用清空文本承载。已绑定:只读展示 gist + 「解绑」
+  // (清授权+解绑,回单机);未绑定:「绑定 gist」按钮 → 展开输入表单。
+  // 绑定失效与未绑定同走一个表单:改绑即重新绑定。
   const repoRow = el("div", "setting-row");
   // 绑定失效折叠为未绑定(2026-11-10 用户拍板:用户只感知绑定与未绑定
   // 两态,不拿气泡批注失效):bindingBroken 时整页按未绑定渲染——地址
-  // 显示「未绑定」、按钮显示「绑定仓库」;重绑走同一授权流程
+  // 显示「未绑定」、按钮显示「绑定 gist」。
+  // D74：绑定显示 gist URL（绑定值恒为 gist id）
   const remoteUi = bindingBroken() ? null : s.remote;
-  // 显示完整 GitHub 路径(与 CLI `mak remote show` 一致)——用户应清晰
-  // 感知 Makara 依赖 GitHub;存储形态保持归一化 owner/name(D27)不变。
-  // URL 可单击:经系统浏览器打开仓库页(2026-11-10 用户需求)
   const repoValue = remoteUi
     ? (() => {
-        const url = `https://github.com/${s.remote}`;
+        const url = `https://gist.github.com/${remoteUi}`;
         const link = el("a", "repo-link", url);
         link.href = url;
         link.addEventListener("click", (ev) => {
@@ -3410,23 +3181,6 @@ async function renderSettings(
   repoRow.append(el("label", "", t("repoLabel")), repoValue);
 
 
-  const doReauthorize = (btn: HTMLButtonElement): void => {
-    void withBusy(btn, t("reauthorizing"), async () => {
-      try {
-        const stage = await invoke<InitStage>("github_reauthorize");
-        if (stage.stage === "device_code") {
-          // 来源是设置页:返回设置页;完成后接管分支自动建仓+绑定。
-          // 先刷新诊断再重开——失效标注/按钮按新状态渲染,否则旧诊断
-          // (authorized:false)会让页面继续呈现失效态
-          showDeviceCode(stage.user_code, stage.verification_uri, () => {
-            void refreshAuthDiag().then(() => void renderSettings(onBack));
-          });
-        }
-      } catch (e) {
-        toast(syncUserError(String(e)), false);
-      }
-    });
-  };
   const syncBtn2 = el(
     "button",
     remoteUi ? "btn btn-small btn-danger" : "btn btn-small",
@@ -3434,11 +3188,9 @@ async function renderSettings(
   );
   syncBtn2.addEventListener("click", () => {
     if (!remoteUi) {
-      // 未绑定：走授权(device flow)——完成后接管分支自动建仓/复用
-      // 默认仓库(用户名/myapikey-vault)并写绑定,全程零输入
-      // (2026-11-10 用户纠正:绑定不该让用户手动填地址,MakaraApp
-      // 透明化 GitHub 层正是产品的承诺)
-      doReauthorize(syncBtn2);
+      // 未绑定 / 绑定失效:进入绑定表单(D75:Token + Gist ID 由用户提供)。
+      // 失效场景预填现有 gist 地址,通常只需换一个 Token
+      void renderBind(onBack, bindingBroken() ? (s.remote ?? "") : "");
       return;
     }
     // 已绑定：解绑（清令牌 + 解绑，一次写清）——确认后执行；
@@ -3657,14 +3409,126 @@ async function renderSettings(
     },
   );
 
+  // ---- 网络代理（D71/D73）：全部出网流量走此代理。即时保存（blur/Enter），
+  // 校验由后端把关（失败整体不落盘，toast 现象并回退输入框）；Test 用
+  // 表单现值（先测后存，未保存的值也能测）。认证（D73）：勾选后展开
+  // 用户名/密码框，提交时后端组合 percent-encode 进 proxy_url——密码不明文
+  // 显示、特殊字符密码安全 roundtrip
+  const h2Network = el("h2", "", t("networkSection"));
+  let proxyUrl = s.proxy_url ?? "";
+  let proxyUser = s.proxy_username ?? "";
+  let proxyPass = s.proxy_password ?? "";
+  const proxyRow = el("div", "setting-row");
+  const proxyInput = el("input", "input");
+  proxyInput.type = "text";
+  proxyInput.value = proxyUrl;
+  proxyInput.placeholder = "(e.g. http://127.0.0.1:7897)";
+  proxyInput.style.width = "200px";
+  // 认证区（D73）：勾选「需要认证」展开；初始态 = 存储值是否带凭据
+  let proxyAuth = proxyUser !== "" || proxyPass !== "";
+  const authRow = el("div", "setting-row");
+  const authCheck = el("input");
+  authCheck.type = "checkbox";
+  authCheck.checked = proxyAuth;
+  authRow.append(el("label", "", t("proxyAuth")), authCheck);
+  const userInput = el("input", "input");
+  userInput.type = "text";
+  userInput.dataset.field = "proxyUser";
+  userInput.value = proxyUser;
+  userInput.placeholder = "(e.g. proxyuser)";
+  userInput.autocomplete = "off";
+  userInput.style.width = "200px";
+  const passInput = el("input", "input");
+  passInput.type = "password";
+  passInput.dataset.field = "proxyPass";
+  passInput.value = proxyPass;
+  passInput.autocomplete = "off";
+  passInput.style.width = "200px";
+  const userRowEl = el("div", "setting-row");
+  userRowEl.append(el("label", "", t("proxyUsername")), userInput);
+  // 密码行：复用 passField 的眼睛切换（label 行内嵌 passField 容器）
+  const passRowEl = el("div", "setting-row");
+  passRowEl.append(el("label", "", t("proxyPassword")), passField(passInput));
+  const syncAuthRows = (): void => {
+    userRowEl.classList.toggle("hidden", !proxyAuth);
+    passRowEl.classList.toggle("hidden", !proxyAuth);
+  };
+  syncAuthRows();
+  authCheck.addEventListener("change", () => {
+    proxyAuth = authCheck.checked;
+    syncAuthRows();
+    // 勾选状态本身即一次保存意图：关掉 = 清凭据（后端按皆 None 原样存）
+    void saveProxy(t("proxySaved"));
+  });
+  // 测试结果走 toast（D73 用户反馈：不用区块内状态行；与保存反馈同款
+  // 气泡，✔/⚠ 由 toast 的 ok 形态区分，文案无句末标点）
+  const testBtn = el("button", "btn btn-small", t("testConnection"));
+  testBtn.addEventListener("click", () =>
+    void withBusy(testBtn, t("testingConnection"), async () => {
+      try {
+        const ms = await invoke<number>("proxy_test", {
+          url: proxyInput.value.trim(),
+          username: proxyAuth ? userInput.value.trim() : null,
+          password: proxyAuth ? passInput.value : null,
+        });
+        toast(t("proxyWorks", ms));
+      } catch (e) {
+        toast(syncUserError(String(e)), false);
+      }
+    }),
+  );
+  proxyRow.append(el("label", "", t("proxyLabel")), proxyInput, testBtn);
+  // Enter = 提交（与 blur 同语义），不意外换行/提交表单
+  proxyInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") proxyInput.blur();
+  });
+  // 保存代理三字段（D73 契约：认证勾选才带凭据，未勾选 null = 后端按
+  // 原样存 URL）。失败回退全部表单态与本地镜像值
+  const saveProxy = (savedToast: string): void => {
+    const prev = {
+      url: proxyUrl,
+      user: proxyUser,
+      pass: proxyPass,
+      auth: authCheck.checked,
+    };
+    proxyUrl = proxyInput.value.trim();
+    proxyUser = userInput.value.trim();
+    proxyPass = passInput.value;
+    void (async () => {
+      const okSave = await persistSettings(savedToast);
+      if (!okSave) {
+        // 校验失败整体未落盘：回退本地值与输入框，保持与真实配置一致
+        proxyUrl = prev.url;
+        proxyUser = prev.user;
+        proxyPass = prev.pass;
+        proxyInput.value = prev.url;
+        userInput.value = prev.user;
+        passInput.value = prev.pass;
+        authCheck.checked = prev.auth;
+        proxyAuth = prev.auth;
+        syncAuthRows();
+      }
+    })();
+  };
+  // Enter = 提交（与 blur 同语义）；change 即保存（与设置页即时保存一致）
+  for (const input of [proxyInput, userInput, passInput]) {
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") input.blur();
+    });
+    input.addEventListener("change", () => {
+      saveProxy(t("proxySaved"));
+    });
+  }
+
   // ---- 日志区（2026-11-05 用户需求）：级别可控 + 文件夹直达;
   // 错误详情在日志文件里,界面只保留简短现象
   const h2Logs = el("h2", "", t("logSection"));
 
 
   // ---- 即时保存（D33）：设置页无「保存设置」按钮，每项配置改完即生效 ----
-  // 远端绑定改由独立的绑定表单保存(见上),不在此函数
-  async function persistSettings(savedToast: string): Promise<void> {
+  // 远端绑定改由独立的绑定表单保存(见上),不在此函数。
+  // 返回是否保存成功（D71 代理输入框据此回退未生效的编辑值）
+  async function persistSettings(savedToast: string): Promise<boolean> {
     try {
       await invoke("set_settings", {
         settings: {
@@ -3673,11 +3537,17 @@ async function renderSettings(
           auto_push: autoPush.checked,
           auto_lock_minutes: lockMinutes,
           log_level: logLevel,
+          proxy_url: proxyUrl,
+          // D73 契约：认证勾选才带凭据；未勾选 null = 后端按原样存 URL
+          proxy_username: proxyAuth ? proxyUser : null,
+          proxy_password: proxyAuth ? proxyPass : null,
         },
       });
       toast(savedToast);
+      return true;
     } catch (e) {
       toast(syncUserError(String(e)), false);
+      return false;
     }
   }
 
@@ -3751,6 +3621,11 @@ async function renderSettings(
     h2Behavior,
     lockRow,
     autoPushRow,
+    h2Network,
+    proxyRow,
+    authRow,
+    userRowEl,
+    passRowEl,
     h2Logs,
     logLevelRow,
     h2Appearance,

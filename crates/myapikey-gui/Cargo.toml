@@ -29,6 +29,7 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 arboard.workspace = true
+url.workspace = true
 tauri-plugin-updater = "2.14.0"
 
 [features]

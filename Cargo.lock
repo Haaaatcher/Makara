@@ -2618,12 +2618,14 @@ dependencies = [
  "dirs 6.0.0",
  "fd-lock",
  "keyring",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -2642,6 +2644,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "url",
  "uuid",
 ]
 

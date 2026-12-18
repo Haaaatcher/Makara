@@ -57,8 +57,6 @@ pub struct Inner {
     pub session: Option<Session>,
     /// 最近一次操作时间（自动锁的计时依据；每次 ops 调用刷新）。
     pub last_activity: Instant,
-    /// 进行中的 GitHub 设备授权（init 阶段短暂存在，仅内存）。
-    pub pending_device: Option<PendingDevice>,
     /// 进行中的初始化探测（D25 交互对齐：授权/绑定后、密码表单前的
     /// 中间态——远端已探明，等前端收解锁密码完成接入/建基线）。
     pub pending_init: Option<PendingInit>,
@@ -67,12 +65,12 @@ pub struct Inner {
 /// 初始化探测中间态：token 已就绪、远端已探明，等解锁密码完成收尾。
 #[derive(Clone)]
 pub struct PendingInit {
-    /// 解析后的仓库（owner/name）。
-    pub repo_id: String,
+    /// 绑定的 gist id（D74；单机模式为空串）。
+    pub gist_id: String,
     /// 授权令牌（finish 阶段上传基线用；接入场景不需上传但记账写盘
     /// 后 remote 已绑定，保留以备 sync）。
     pub token: String,
-    /// 远端当前密文（`None` = 空仓库/未创建，finish 时上传基线）。
+    /// 远端当前密文（`None` = 空 gist/未创建，finish 时上传基线）。
     pub head: Option<(String, Vec<u8>)>,
 }
 
@@ -84,28 +82,29 @@ pub struct Session {
     pub data: VaultData,
 }
 
-/// 设备授权中间态。`dc.device_code` 是机密，绝不能发给前端。
-#[derive(Clone)]
-pub struct PendingDevice {
-    /// OAuth client_id。
-    pub client_id: String,
-    /// 设备码信息（轮询用，整体保留以复用 expires_in/interval）。
-    pub dc: github::DeviceCode,
-}
-
 impl Shared {
-    /// 组装共享状态：路径 + 配置 + 已存 GitHub token 的 git 认证。
+    /// 组装共享状态：路径 + 配置 + 代理装载。
     ///
     /// # Errors
     /// 路径解析失败（如 MYAPIKEY_HOME 非法）。
     pub fn new() -> Result<Self> {
         let dirs = AppDirs::load()?;
+        // 代理装载（D71）：启动期即生效——同步等后台网络动作都在本
+        // 函数返回后展开。非法配置降级默认路径并留日志（与 CLI 启动同
+        // 语义，`remote proxy` / 设置页是修正入口）
+        match AppConfig::load(&dirs) {
+            Ok(cfg) => {
+                if let Err(e) = myapikey_core::net::configure(cfg.proxy_url.as_deref()) {
+                    myapikey_core::log::error("gui", &format!("proxy config ignored: {e}"));
+                }
+            }
+            Err(e) => myapikey_core::log::error("gui", &format!("config load failed: {e}")),
+        }
         Ok(Self {
             write: Mutex::new(()),
             inner: Mutex::new(Inner {
                 session: None,
                 last_activity: Instant::now(),
-                pending_device: None,
                 pending_init: None,
             }),
             dirs,
@@ -122,7 +121,7 @@ impl Shared {
     }
 }
 
-/// 组装同步通道：config 里的远端仓库 + keychain 现读 token（D25）。
+/// 组装同步通道：config 里的远端 gist 绑定 + keychain 现读 token（D74）。
 ///
 /// token **每次现读**而非启动时缓存——凭据库可能被另一端刷新（CLI 重新
 /// 授权、token 失效自愈），现读让"刷了就能用"成为结构保证而非修补。
@@ -151,18 +150,6 @@ fn remote_of(sh: &Shared) -> Result<Option<Box<dyn myapikey_core::remote::SyncSt
 /// 系统打开浏览器失败（无头环境等）。
 pub fn open_external(url: &str) -> Result<()> {
     github::open_browser(url)
-}
-
-/// 写路径认证失败时的自动续期：keychain 有刷新令牌 → 静默换新 access
-/// token（+ 轮换后的刷新令牌）。`Ok(())` = 已续期，调用方重试一次写
-/// 操作（重试会现读新凭据）；`Err` = 续期失败，调用方必须把原因并入
-/// 错误展示——用户只看到 401 而不知道续期为何没救场，等于诊断线索
-/// 被吞（2026-11-03 修复：原布尔封装吞掉了失败原因）。
-fn try_refresh_and_retry_setup(sh: &Shared) -> Result<()> {
-    // client_id 取环境变量覆盖（2026-10-31 审查采纳：原硬编码会让覆盖
-    // 部署下的刷新必败）
-    let client_id = github::effective_client_id()?;
-    myapikey_core::github::refresh_access_token(&sh.dirs, &client_id).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +219,15 @@ pub struct StatusView {
 }
 
 /// 设置页数据。
+///
+/// 代理三字段的读写契约（D73）：
+/// - **读**（`settings_view`）：`proxy_url` 恒为**不含 userinfo 的基础地址**，
+///   凭据拆解进 `proxy_username` / `proxy_password`（percent-decode 后的
+///   原文，前端密码框原生掩码）——回填即所见；
+/// - **写**（`set_settings`）：凭据两者皆 `None` → `proxy_url` **原样**校验
+///   存储（粘贴的带凭据完整 URL 不被改写）；任一有值 → 经
+///   [`myapikey_core::net::compose`] 组合 percent-encode 进单一 `proxy_url`
+///   （config 格式零变化，D72 兼容面不扩大）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsView {
     pub remote: Option<String>,
@@ -240,30 +236,35 @@ pub struct SettingsView {
     pub auto_lock_minutes: u32,
     /// 文件日志级别(off/error/info/debug)——设置页可控,即时生效。
     pub log_level: String,
+    /// 网络代理地址（D71，http/https/socks5/socks5h）——设置页可控，即时生效。
+    /// `None` = 直连（环境变量照常生效）。展示端负责打码。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// 代理认证用户名（D73；读 = 拆解回填，写 = `None` 视为不设置）。
+    #[serde(default)]
+    pub proxy_username: Option<String>,
+    /// 代理认证密码（D73；仅经 IPC 组合落盘，不单独存储、不进日志）。
+    #[serde(default)]
+    pub proxy_password: Option<String>,
 }
 
-/// 初始化的第一步返回：直接完成，或需要浏览器授权。
+/// 初始化第一步的返回：直接完成，或进入下一页。
 #[derive(Debug, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum InitStage {
-    /// 全部完成（无 GitHub 或 token 已存在直接复用）。
-    /// `refresh = true` 表示这只是**授权刷新**（已初始化机器的 token 失效
-    /// 自愈，2026-10-26 补齐闭环：vault 未动），前端据此选文案。
+    /// 全部完成。
+    /// `refresh = true` 表示这只是**绑定刷新**（已初始化机器在设置页
+    /// 重新绑定，vault 未动），前端据此选文案。
     Done {
         joined: bool,
         records: usize,
         #[serde(default)]
         refresh: bool,
     },
-    /// 需要用户在浏览器完成设备授权，然后调 `init_device_authorized`。
-    DeviceCode {
-        user_code: String,
-        verification_uri: String,
-    },
-    /// 探测完成（授权/绑定后）：远端状态已明确，前端据此显示密码表单
+    /// 探测完成（绑定校验通过后）：远端状态已明确，前端据此显示密码表单
     /// —— `has_data = true` 显示"输入解锁密码接入"；false 显示"设置新的
     /// 解锁密码"。用户提交后调 `init_finish` 收尾。
-    ProbeDone { has_data: bool, repo: String },
+    ProbeDone { has_data: bool, gist: String },
 }
 
 /// 记录编辑表单（前端提交）。
@@ -427,7 +428,6 @@ pub fn lock(sh: &Shared) {
     clear_remembered_if_any(sh);
     let mut g = enter(&sh.inner);
     g.session = None;
-    g.pending_device = None;
     // 初始化中间态（含令牌与远端意图）同样随锁定作废（2026-10-31
     // 审查可选采纳：此前驻留内存到进程结束）
     g.pending_init = None;
@@ -645,49 +645,18 @@ pub fn save_record(
         let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
             .as_ref()
             .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-        // 认证失败 → 刷新令牌静默续期 → 重试一次（重试会现读新凭据）。
         // D67 修复：SyncOutcome（pushed / push_error）不再丢弃——推送结果
         // 随 SaveResultView 回前端如实反馈（CLI 同路径有 "Synced to GitHub"
         // 提示，GUI 此前静默吞掉，用户无从得知是否已推送）
         let outcome: myapikey_core::sync::SyncOutcome = {
-            match sync::save(
+            sync::save(
                 &sh.dirs,
                 &passphrase,
                 &data,
                 remote_dyn,
                 cfg.auto_push,
                 &mut cfg,
-            ) {
-                Err(e) if myapikey_core::sync::is_auth_error(&e.to_string()) => {
-                    match try_refresh_and_retry_setup(sh) {
-                        Ok(()) => {
-                            let mut cfg = sh.config();
-                            let remote = remote_of(sh)?;
-                            let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
-                                .as_ref()
-                                .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-                            sync::save(
-                                &sh.dirs,
-                                &passphrase,
-                                &data,
-                                remote_dyn,
-                                cfg.auto_push,
-                                &mut cfg,
-                            )?
-                        }
-                        Err(re) => {
-                            myapikey_core::log::error(
-                                "gui",
-                                &format!("token refresh failed: {re}"),
-                            );
-                            return Err(Error::Usage(format!(
-                                "{e} — re-bind from the banner on the main page"
-                            )));
-                        }
-                    }
-                }
-                other => other?,
-            }
+            )?
         };
         (outcome.pushed, outcome.push_error, {
             outcome.remote.as_deref().is_none_or(str::is_empty)
@@ -744,44 +713,14 @@ pub fn delete_record(sh: &Shared, id_str: &str) -> Result<()> {
         let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
             .as_ref()
             .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-        // 认证失败 → 刷新令牌静默续期 → 重试一次（重试会现读新凭据）
-        match sync::save(
+        sync::save(
             &sh.dirs,
             &passphrase,
             &data,
             remote_dyn,
             cfg.auto_push,
             &mut cfg,
-        ) {
-            Err(e) if myapikey_core::sync::is_auth_error(&e.to_string()) => {
-                match try_refresh_and_retry_setup(sh) {
-                    Ok(()) => {
-                        let mut cfg = sh.config();
-                        let remote = remote_of(sh)?;
-                        let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
-                            .as_ref()
-                            .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-                        sync::save(
-                            &sh.dirs,
-                            &passphrase,
-                            &data,
-                            remote_dyn,
-                            cfg.auto_push,
-                            &mut cfg,
-                        )?;
-                    }
-                    Err(re) => {
-                        myapikey_core::log::error("gui", &format!("token refresh failed: {re}"));
-                        return Err(Error::Usage(format!(
-                            "{e} — re-bind from the banner on the main page"
-                        )));
-                    }
-                }
-            }
-            other => {
-                other?;
-            }
-        }
+        )?;
     }
     let mut g = enter(&sh.inner);
     session_of(&mut g)?.data = data;
@@ -856,8 +795,7 @@ pub fn export_records(sh: &Shared, path: &str) -> Result<ExportedView> {
 
 /// JSON 导入：按 id LWW 合并（core `import_records`，与 CLI `makara
 /// import` 同语义）。零变化（幂等导入）不落盘不推送；有变化走与
-/// delete_record 同一编排（实例锁 + `sync::save` + 认证失败静默续期
-/// 重试）并回写会话。
+/// delete_record 同一编排（实例锁 + `sync::save`）并回写会话。
 ///
 /// # Errors
 /// 会话未解锁 / JSON 解析失败 / 落盘或推送失败。
@@ -924,43 +862,14 @@ pub fn import_records_cmd(sh: &Shared, json: &str) -> Result<ImportedView> {
     let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
         .as_ref()
         .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-    match sync::save(
+    sync::save(
         &sh.dirs,
         &passphrase,
         &data,
         remote_dyn,
         cfg.auto_push,
         &mut cfg,
-    ) {
-        Err(e) if myapikey_core::sync::is_auth_error(&e.to_string()) => {
-            match try_refresh_and_retry_setup(sh) {
-                Ok(()) => {
-                    let mut cfg = sh.config();
-                    let remote = remote_of(sh)?;
-                    let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
-                        .as_ref()
-                        .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-                    sync::save(
-                        &sh.dirs,
-                        &passphrase,
-                        &data,
-                        remote_dyn,
-                        cfg.auto_push,
-                        &mut cfg,
-                    )?;
-                }
-                Err(re) => {
-                    myapikey_core::log::error("gui", &format!("token refresh failed: {re}"));
-                    return Err(Error::Usage(format!(
-                        "{e} — re-bind from the banner on the main page"
-                    )));
-                }
-            }
-        }
-        other => {
-            other?;
-        }
-    }
+    )?;
     let mut g = enter(&sh.inner);
     session_of(&mut g)?.data = data;
     Ok(ImportedView {
@@ -1185,36 +1094,7 @@ pub fn sync_now(sh: &Shared) -> Result<SyncView> {
                     .into(),
             ));
         };
-        // 认证失败 → 刷新令牌静默续期 → 重建远端重试一次（与写路径
-        // save、CLI sync 同策略）。重建不可省：GitHubStore 构造时把
-        // token 缓存进结构体，续期后旧对象里还是过期凭据。缺这套包装
-        // 时 access token 过期（约 8 小时）后 GUI 手动同步必然 401，
-        // 而 CLI 同操作却能静默恢复（2026-11-03 用户实测反馈）
-        match sync::sync(&sh.dirs, &passphrase, &remote, cfg.tombstone_days, &mut cfg) {
-            Err(e) if myapikey_core::sync::is_auth_error(&e.to_string()) => {
-                match try_refresh_and_retry_setup(sh) {
-                    Ok(()) => {
-                        let mut cfg = sh.config();
-                        let remote = remote_of(sh)?;
-                        let Some(remote) = remote else {
-                            return Err(Error::Usage(
-                                "standalone mode: no remote is bound to sync with. \
-                                 Bind one on the settings page"
-                                    .into(),
-                            ));
-                        };
-                        sync::sync(&sh.dirs, &passphrase, &remote, cfg.tombstone_days, &mut cfg)?
-                    }
-                    Err(re) => {
-                        myapikey_core::log::error("gui", &format!("token refresh failed: {re}"));
-                        return Err(Error::Usage(format!(
-                            "{e} — re-bind from the banner on the main page"
-                        )));
-                    }
-                }
-            }
-            other => other?,
-        }
+        sync::sync(&sh.dirs, &passphrase, &remote, cfg.tombstone_days, &mut cfg)?
     };
 
     // 同步状态（含 last_sync_at）一律由 core 的 mark_synced 在"达成
@@ -1248,7 +1128,7 @@ pub fn sync_now(sh: &Shared) -> Result<SyncView> {
 ///
 /// # Errors
 /// 未解锁 / 旧密码不正确（本地 vault 解密失败）/ 新密码长度越界 /
-/// 落盘或推送失败（推送 401 时静默续期重试一次，与写路径同策略）。
+/// 落盘或推送失败。
 pub fn change_passphrase(sh: &Shared, old_passphrase: &str, new_passphrase: &str) -> Result<()> {
     // 长度硬性限制(8–128 字符;2026-11-04 用户要求)
     vault::validate_passphrase(new_passphrase)?;
@@ -1272,9 +1152,7 @@ pub fn change_passphrase(sh: &Shared, old_passphrase: &str, new_passphrase: &str
     // 改密码后"锁定时长内重启免输"的体验得以延续
     let remember_minutes = sh.config().auto_lock_minutes;
 
-    // 实例锁（与 CLI 互斥）内落盘 + 推送；认证失败 → 刷新令牌静默
-    // 续期 → 重建远端（旧对象缓存着过期 token）重试一次——与
-    // sync_now / save 同策略
+    // 实例锁（与 CLI 互斥）内落盘 + 推送
     {
         let _instance = myapikey_core::lock::acquire(&sh.dirs)?;
         let mut cfg = sh.config();
@@ -1282,43 +1160,14 @@ pub fn change_passphrase(sh: &Shared, old_passphrase: &str, new_passphrase: &str
         let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
             .as_ref()
             .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-        match sync::save(
+        sync::save(
             &sh.dirs,
             new_passphrase,
             &data,
             remote_dyn,
             cfg.auto_push,
             &mut cfg,
-        ) {
-            Err(e) if myapikey_core::sync::is_auth_error(&e.to_string()) => {
-                match try_refresh_and_retry_setup(sh) {
-                    Ok(()) => {
-                        let mut cfg = sh.config();
-                        let remote = remote_of(sh)?;
-                        let remote_dyn: Option<&dyn myapikey_core::remote::SyncStore> = remote
-                            .as_ref()
-                            .map(|r| r as &dyn myapikey_core::remote::SyncStore);
-                        sync::save(
-                            &sh.dirs,
-                            new_passphrase,
-                            &data,
-                            remote_dyn,
-                            cfg.auto_push,
-                            &mut cfg,
-                        )?;
-                    }
-                    Err(re) => {
-                        myapikey_core::log::error("gui", &format!("token refresh failed: {re}"));
-                        return Err(Error::Usage(format!(
-                            "{e} — re-bind from the banner on the main page"
-                        )));
-                    }
-                }
-            }
-            other => {
-                other?;
-            }
-        }
+        )?;
     }
 
     // 会话密码替换：后续写命令直接以新密码工作，无需重新解锁
@@ -1338,31 +1187,34 @@ pub fn change_passphrase(sh: &Shared, old_passphrase: &str, new_passphrase: &str
     Ok(())
 }
 
-/// GitHub 授权/安装诊断视图（2026-11-04 分步引导）。
+/// GitHub 授权诊断视图（D74 简化：安装三态随仓库管理面移除）。
 #[derive(Debug, Clone, Serialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "诊断视图天然是逐项布尔状态集合,前端按布尔渲染引导分支"
-)]
 pub struct GhDiagView {
-    /// 凭据库有 GitHub 令牌（device flow 授权完成过）。
+    /// 凭据库有 GitHub 同步令牌。
     pub authorized: bool,
-    /// 令牌对 GET /user 有效（未过期/未被撤销）。
+    /// 令牌对 GET /user 有效（未被撤销）。
     pub token_valid: bool,
-    /// GitHub App 已安装到用户账号（未安装 = 令牌对仓库无权）。
-    pub installed: bool,
-    /// 未安装时的安装页 URL（引导直达）。
-    pub install_url: Option<String>,
-    /// 已绑定远端仓库（单机模式无同步，不引导）。
+    /// 已绑定远端（单机模式无同步，不引导）。
     pub remote_bound: bool,
-    /// 绑定仓库可访问（安装范围含它且 Contents 可写）。
-    /// `None` = 未绑定或未安装，无从判断。
-    pub repo_accessible: Option<bool>,
 }
 
-/// GitHub 授权/安装诊断（网络探测 GET /user、/user/installations、
-/// /repos/{owner}/{name}，放线程池；**无会话要求**——凭据库与配置
-/// 独立于解锁状态，锁屏时引导条也能给出正确指引）。
+/// 可作为 gist 绑定呈现的配置值（D74/D75 视图层防线）。
+///
+/// 遗留 `owner/name`（D74 前的仓库绑定）等非 gist 形态一律折叠为
+/// `None`——这类值若原样上送，前端会把它拼成
+/// `gist.github.com/<owner>/<name>` 的无效链接（2026-12-18 Windows
+/// 实测：升级用户的设置页出现假 gist 链接）。按 2026-11-10 拍板的
+/// 「用户只感知绑定与未绑定两态」，非法形态等同未绑定；同步路径仍由
+/// `parse_binding` 报错并给出重绑出路（D74 语义不变）。
+fn gist_binding(cfg: &AppConfig) -> Option<String> {
+    cfg.remote_repo
+        .clone()
+        .filter(|u| myapikey_core::remote::parse_binding(u).is_ok())
+}
+
+/// GitHub 授权诊断（网络探测 GET /user，放线程池；**无会话要求**——
+/// 凭据库与配置独立于解锁状态，锁屏时界面也能给出正确指引）：
+/// 只回答令牌有效性一问。
 ///
 /// # Errors
 /// 网络请求失败（诊断失败不等于授权失效，前端保留现状引导）。
@@ -1374,32 +1226,14 @@ pub fn github_diagnose(sh: &Shared) -> Result<GhDiagView> {
         return Ok(GhDiagView {
             authorized: false,
             token_valid: false,
-            installed: false,
-            install_url: None,
             remote_bound: false,
-            repo_accessible: None,
         });
     };
-    let cfg = sh.config();
-    let repo: Option<(String, String)> = cfg
-        .remote_repo
-        .as_deref()
-        .and_then(|r| myapikey_core::remote::parse_github_repo(r).ok())
-        .map(|id| {
-            id.split_once('/').map_or_else(
-                || (id.clone(), String::new()),
-                |(o, n)| (o.to_string(), n.to_string()),
-            )
-        });
-    let repo_ref = repo.as_ref().map(|(o, n)| (o.as_str(), n.as_str()));
-    let diag = github::diagnose_github_auth(&token, repo_ref)?;
+    let diag = github::diagnose_github_auth(&token)?;
     Ok(GhDiagView {
         authorized: true,
         token_valid: diag.token_valid,
-        installed: diag.installed,
-        install_url: diag.install_url,
-        remote_bound: cfg.remote_repo.is_some(),
-        repo_accessible: diag.repo_accessible,
+        remote_bound: gist_binding(&sh.config()).is_some(),
     })
 }
 
@@ -1418,12 +1252,16 @@ pub fn status_view(sh: &Shared) -> Result<StatusView> {
     // 判断必须与 remote_of 同语义(令牌**读得到**才算绑定):曾写成
     // `is_ok()`(只表示后端没坏,条目不存在也 ok),导致 chip 显示已绑定
     // 而 sync 按 standalone 拒绝——两处矛盾(2026-11-13 Windows 实测)。
-    let remote = info.remote.filter(|_| {
-        myapikey_core::github::keychain_token(&sh.dirs)
-            .ok()
-            .flatten()
-            .is_some()
-    });
+    // 形态合法性一并折叠(遗留仓库绑定,见 gist_binding 文档)。
+    let remote = info
+        .remote
+        .filter(|_| {
+            myapikey_core::github::keychain_token(&sh.dirs)
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .and_then(|_| gist_binding(&sh.config()));
     Ok(StatusView {
         remote,
         pending: info.pending,
@@ -1453,14 +1291,31 @@ pub fn fetch_models_cmd(protocol: &str, base_url: &str, api_key: &str) -> Vec<St
 }
 
 /// 读取设置视图。
+///
+/// 代理字段按 D73 契约拆解回填：`proxy_url` 剥离 userinfo，凭据解码进
+/// 独立字段（前端密码框原生掩码）。存储值非法（手改文件）时拆解失败
+/// 降级为原样放进 `proxy_url`、凭据置空——坏值最终由 `set_settings`
+/// 或启动装载的既有校验兜底。
 pub fn settings_view(sh: &Shared) -> Result<SettingsView> {
     let cfg = sh.config();
+    let (proxy_url, proxy_username, proxy_password) = match cfg.proxy_url.as_deref() {
+        Some(p) => match myapikey_core::net::split(p) {
+            Ok(v) => (Some(v.base), v.username, v.password),
+            Err(_) => (Some(p.to_string()), None, None),
+        },
+        None => (None, None, None),
+    };
     Ok(SettingsView {
-        remote: cfg.remote_repo.clone(),
+        // 非 gist 形态（遗留仓库绑定）折叠为未绑定：前端会把该值直接拼成
+        // gist 链接，原样上送 = 给用户一个假链接（gist_binding 文档）
+        remote: gist_binding(&cfg),
         tombstone_days: cfg.tombstone_days,
         auto_push: cfg.auto_push,
         auto_lock_minutes: cfg.auto_lock_minutes,
         log_level: cfg.log_level,
+        proxy_url,
+        proxy_username,
+        proxy_password,
     })
 }
 
@@ -1476,15 +1331,35 @@ pub fn set_settings(sh: &Shared, s: &SettingsView) -> Result<()> {
     // 日志级别即时生效(文件日志器是全局原子量,2026-11-05 用户需求)
     cfg.log_level.clone_from(&s.log_level);
     myapikey_core::log::set_level(&cfg.log_level);
-    // 远端统一存 GitHub 形态（owner/name）；清空 = 解绑（2026-10-26 修复：
-    // 此前静默保留旧远端，设置页显示为空但同步仍在跑，UI 与实际背离）。
-    // 解析成功后才统一落盘——解析失败时其他设置一并回滚，不留半保存态
-    // （2026-10-31 审查修复：save 曾在 remote 赋值之前执行，改动完全不落盘）
+    // 网络代理（D71/D73）：与 remote 同模式——校验通过才赋值，失败整体
+    // 回滚不留半保存态；落盘后进程内即时装载（同 log_level 全局量先例）。
+    // 凭据契约见 SettingsView 文档：皆 None → 原样（粘贴完整 URL 保留）；
+    // 任一有值 → compose 组合（字段优先）
+    cfg.proxy_url = match s.proxy_url.as_deref().map(str::trim) {
+        Some(u) if !u.is_empty() => {
+            let user = s.proxy_username.as_deref().map(str::trim);
+            let pass = s.proxy_password.as_deref();
+            let user = user.filter(|v| !v.is_empty());
+            let pass = pass.filter(|v| !v.is_empty());
+            Some(myapikey_core::net::compose(u, user, pass)?)
+        }
+        _ => None,
+    };
+    // 远端统一存 gist id（D74，parse_binding 只接受 gist 形态）；清空 =
+    // 解绑（2026-10-26 修复：此前静默保留旧远端，设置页显示为空但同步
+    // 仍在跑，UI 与实际背离）。解析成功后才统一落盘——解析失败时其他
+    // 设置一并回滚，不留半保存态（2026-10-31 审查修复：save 曾在 remote
+    // 赋值之前执行，改动完全不落盘）
     cfg.remote_repo = match s.remote.as_deref().map(str::trim) {
-        Some(u) if !u.is_empty() => Some(myapikey_core::remote::parse_github_repo(u)?),
+        Some(u) if !u.is_empty() => Some(myapikey_core::remote::parse_binding(u)?),
         _ => None,
     };
     cfg.save(&sh.dirs)?;
+    // 代理即时装载：落盘值已过 validate（scheme 白名单），configure 的
+    // 再次校验是双保险；失败不回滚文件（下次启动会以同语义降级并留日志）
+    if let Err(e) = myapikey_core::net::configure(cfg.proxy_url.as_deref()) {
+        myapikey_core::log::error("gui", &format!("proxy configure failed: {e}"));
+    }
     // 解锁会话中按新时长立即重写记住副本（2026-11-04 用户真机命中）：
     // 只改配置不动副本的话，改「永不」后旧副本（如默认 10 分钟 TTL）仍
     // 在倒计时，重启即撞密码要求——设置形同虚设。未解锁时无副本可写，
@@ -1505,56 +1380,50 @@ pub fn set_settings(sh: &Shared, s: &SettingsView) -> Result<()> {
 // 初始化（首次使用）
 // ---------------------------------------------------------------------------
 
-/// 初始化第一步：设解锁密码，可选远端/GitHub 一键。
-///
-/// 返回 [`InitStage::Done`]（无 GitHub，或 token 已存在直接完成）或
-/// [`InitStage::DeviceCode`]（前端展示码，用户授权后调
-/// [`init_device_authorized`]）。
-///
-/// # Errors
-/// 已初始化 / GitHub API 失败 / 保存失败。
-/// 初始化第一步：选择模式并探测远端（**不收解锁密码**——密码语义由
+/// 初始化第一步：选模式并校验绑定（**不收解锁密码**——密码语义由
 /// 远端状态决定，探测完成返回 [`InitStage::ProbeDone`] 后前端才显示
 /// 对应的密码表单）。
 ///
-/// - GitHub 模式：有效令牌复用（直接探测）；否则走浏览器 Device Flow
-///   （返回 [`InitStage::DeviceCode`]，授权完成调
-///   [`init_device_authorized`] 继续探测）。
-/// - 手动地址模式：要求本机已有授权令牌。
-/// - 均无：返回 `ProbeDone { has_data: false }`（纯单机，finish 时
-///   只建本地 vault）。
+/// - `remote = None`：单机，直接返回 `ProbeDone { has_data: false }`；
+/// - `remote = Some(gist)`：Token + Gist ID 由用户提供（D75）。`token`
+///   为空时回退用凭据库已存的令牌；两项经 [`github::check_gist_access`]
+///   校验通过后令牌入库，再探测远端。
 ///
 /// # Errors
-/// 已初始化 / GitHub API 失败 / 远端地址非法。
-pub fn init_start(
-    sh: &Shared,
-    remote: Option<&str>,
-    github_repo: Option<&str>,
-) -> Result<InitStage> {
+/// 已初始化 / gist 地址非法 / 令牌缺失或校验不通过（文案含出路）/
+/// 远端探测失败。
+pub fn init_start(sh: &Shared, remote: Option<&str>, token: Option<&str>) -> Result<InitStage> {
     if sh.dirs.is_initialized() {
         return Err(Error::Usage("already initialized on this machine".into()));
     }
-    // token 已存在（例如本机装过 CLI）且**确认仍有效**（失效条目会被清除）→
-    // 直接探测（无需浏览器）；GitHub 模式无令牌 → 走设备授权
-    if github_repo.is_some() && github::valid_keychain_token(&sh.dirs)?.is_some() {
-        return init_probe(sh, remote, github_repo);
-    }
-    if let Some(_name) = github_repo {
-        let client_id = github::effective_client_id()?;
-        let dc = github::start_device_flow(&client_id)?;
-        let mut g = enter(&sh.inner);
-        g.pending_device = Some(PendingDevice {
-            client_id,
-            dc: dc.clone(),
-        });
-        let _ = github::open_browser(&dc.verification_uri);
-        return Ok(InitStage::DeviceCode {
-            user_code: dc.user_code,
-            verification_uri: dc.verification_uri,
-        });
-    }
+    let Some(gist) = remote else {
+        return init_probe(sh, None);
+    };
+    let gist_id = establish_binding(sh, gist, token)?;
+    init_probe(sh, Some(&gist_id))
+}
 
-    init_probe(sh, remote, github_repo)
+/// 建立「令牌 + gist」绑定（D75，初始化与设置页共用）：解析 gist 地址
+/// → 取定令牌（`token` 为空则用凭据库已存的）→ [`github::check_gist_access`]
+/// 校验 → 令牌入库。返回 gist id。
+///
+/// 校验通过前不写任何存储：坏令牌/不存在的 gist 不留半保存态。
+///
+/// # Errors
+/// gist 地址非法 / 未提供令牌且凭据库也没有 / 校验不通过（文案含出路）。
+fn establish_binding(sh: &Shared, gist: &str, token: Option<&str>) -> Result<String> {
+    let gist_id = myapikey_core::remote::parse_binding(gist)?;
+    let token = match token.map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => github::keychain_token(&sh.dirs)?.ok_or_else(|| {
+            Error::Usage(
+                "the GitHub token is missing.\n  Paste a token with the `gist` scope".into(),
+            )
+        })?,
+    };
+    github::check_gist_access(&token, &gist_id)?;
+    github::keychain_set_token(&sh.dirs, &token)?;
+    Ok(gist_id)
 }
 
 /// 绑定后的立即对账（D55）：以会话主密码跑完整 sync 状态机（拉取/
@@ -1597,160 +1466,95 @@ fn reconcile_after_bind(
     Ok(alive)
 }
 
-/// 用户完成浏览器授权后调用：轮询 token → 建仓 → 完成初始化。
+/// 设置页绑定/重新绑定（已初始化机器）：Token + Gist ID 校验通过后写入
+/// 绑定，随即以会话密码对账一次（D55：裸绑定会让本地与远端的漂移留到
+/// 下次同步才暴露）。vault 不动。
 ///
 /// # Errors
-/// 无进行中的授权 / 授权被拒或超时 / 后续步骤失败。
-pub fn init_device_authorized(sh: &Shared) -> Result<InitStage> {
-    let pending = {
-        let g = enter(&sh.inner);
-        g.pending_device
-            .clone()
-            .ok_or_else(|| Error::Usage("no binding in progress".into()))?
-    };
-    let tokens = github::poll_device_token(&sh.dirs, &pending.dc, &pending.client_id)?;
-    // refresh token 在 poll 内部已入存储（有才写）；这里只存 access
-    github::keychain_set_token(&sh.dirs, &tokens.access_token)?;
+/// 未初始化 / gist 地址非法 / 令牌缺失或校验不通过（文案含出路）。
+/// 对账失败不回滚绑定，落日志并由下一次同步如实暴露。
+pub fn bind_github(sh: &Shared, token: &str, gist: &str) -> Result<InitStage> {
+    if !sh.dirs.is_initialized() {
+        return Err(Error::Usage("not initialized yet; run init first".into()));
+    }
+    let gist_id = establish_binding(sh, gist, Some(token))?;
+    let mut cfg = sh.config();
+    cfg.remote_repo = Some(gist_id);
+    cfg.save(&sh.dirs)?;
+    myapikey_core::log::info("gui", "gist binding updated");
     {
         let mut g = enter(&sh.inner);
-        g.pending_device = None;
+        g.pending_init = None;
     }
-    // 已初始化机器走到这里 = 授权刷新（token 失效自愈）：不重建 vault，
-    // 只更新认证并把 remote 重新指向同步仓库（与 CLI init --github 的
-    // 刷新分支同语义，2026-10-26 补齐 GUI 侧闭环）
-    if sh.dirs.is_initialized() {
-        let owner = github::api_login(&tokens.access_token)?;
-        let repo_name = sh.config().default_repo_name;
-        let url = github::api_ensure_repo(&tokens.access_token, &owner, &repo_name)?;
-        // remote_repo 存储形态恒为归一化 owner/name（api_ensure_repo 返回
-        // 完整 URL，直接存会让同一字段出现两种形态——设置页预填与
-        // status 显示随之不一致，2026-10-31 修复）
-        let repo = myapikey_core::remote::parse_github_repo(&url)?;
-        let mut cfg = sh.config();
-        cfg.remote_repo = Some(repo);
-        cfg.save(&sh.dirs)?;
-        // 绑定即对账（D55）：接管分支不再裸绑定——历史上绑定后本地与
-        // 远端可能各自漂移，残留快照会在下次同步时以基线形态推上远端
-        // （2026-11-12 真实踩中：双端默认仓名分叉后，Mac 把 10-23 的
-        // 冒烟残留推进了新建仓库，用户误读为远端被覆盖）。无会话
-        // （锁定态，正常入口到不了设置页，防御分支）或对账失败都不
-        // 回滚绑定：前者留待解锁后同步，后者下一次同步如实暴露
-        let mut records = enter(&sh.inner)
-            .session
-            .as_ref()
-            .map_or(0, |s| s.data.alive_records().count());
-        if let Ok(Some(remote)) = remote_of(sh) {
-            match reconcile_after_bind(sh, remote.as_ref()) {
-                Ok(alive) => records = alive,
-                Err(e) => myapikey_core::log::error("bind", &format!("post-bind sync failed: {e}")),
-            }
+    // 绑定即对账（D55）：无会话（锁定态，防御分支）或对账失败都不回滚
+    // 绑定——前者留待解锁后同步，后者下一次同步如实暴露
+    let mut records = enter(&sh.inner)
+        .session
+        .as_ref()
+        .map_or(0, |s| s.data.alive_records().count());
+    if let Ok(Some(remote)) = remote_of(sh) {
+        match reconcile_after_bind(sh, remote.as_ref()) {
+            Ok(alive) => records = alive,
+            Err(e) => myapikey_core::log::error("bind", &format!("post-bind sync failed: {e}")),
         }
-        return Ok(InitStage::Done {
-            joined: false,
-            records,
-            refresh: true,
-        });
     }
-    // 新初始化路径：令牌已入库 → 探测远端（有数据则前端要求输入解锁密码
-    // 接入；空仓库则前端要求设置新密码），密码表单由前端按 has_data 显示
-    let repo_name = sh.config().default_repo_name;
-    init_probe(sh, None, Some(&repo_name))
+    Ok(InitStage::Done {
+        joined: false,
+        records,
+        refresh: true,
+    })
 }
 
-/// 忘记 GitHub 授权：数据层一次写清——清除本机令牌（access/refresh）
-/// **并解绑远端**（`unbind_remote`：remote_repo 与同步记账三件套一并
-/// 归零，与 `mark_synced` 对称）。vault 与 GitHub 上的仓库都不受影响。
+/// 忘记 GitHub 授权：数据层一次写清——清除本机同步令牌**并解绑远端**
+/// （`unbind_remote`：remote_repo 与同步记账三件套一并归零，与
+/// `mark_synced` 对称）。vault 与 GitHub 上的 gist 都不受影响。
 /// 与 CLI `makara remote unset` 同语义。
 ///
-/// 返回是否清到了令牌（false = 本来就没有令牌，解绑仍会执行）。
+/// 返回清除前是否有令牌（false = 本来就没有令牌，解绑仍会执行）。
 ///
 /// # Errors
 /// 凭据库 / config 写盘失败。
 pub fn forget_github(sh: &Shared) -> Result<bool> {
-    let had_token = myapikey_core::github::keychain_delete_token(&sh.dirs)?;
+    let had_token = myapikey_core::github::keychain_token(&sh.dirs)?.is_some();
+    myapikey_core::github::keychain_delete_token(&sh.dirs)?;
     myapikey_core::log::info(
         "gui",
         &format!("github authorization forgotten (had token = {had_token})"),
     );
     let mut cfg = sh.config();
     myapikey_core::sync::unbind_remote(&sh.dirs, &mut cfg);
-    // 进行中的授权/绑定中间态一并作废（2026-10-31 审查可选采纳）
+    // 进行中的初始化中间态一并作废
     {
         let mut g = enter(&sh.inner);
-        g.pending_device = None;
         g.pending_init = None;
     }
     Ok(had_token)
 }
 
-/// 重新授权 GitHub（设置页入口，2026-10-26）：起设备授权流并返回码页
-/// 数据；授权完成由 [`init_device_authorized`] 的已初始化分流收尾。
-/// 适用场景：token 失效（远端报 Invalid username or token）后自愈。
-///
-/// # Errors
-/// 无凭据库 / 设备流发起失败。
-pub fn github_reauthorize(sh: &Shared) -> Result<InitStage> {
-    myapikey_core::log::info("gui", "re-authorize requested (device flow starting)");
-    let client_id = github::effective_client_id()?;
-    let dc = github::start_device_flow(&client_id)?;
-    let mut g = enter(&sh.inner);
-    g.pending_device = Some(PendingDevice {
-        client_id,
-        dc: dc.clone(),
-    });
-    drop(g);
-    let _ = github::open_browser(&dc.verification_uri);
-    Ok(InitStage::DeviceCode {
-        user_code: dc.user_code,
-        verification_uri: dc.verification_uri,
-    })
-}
-
-/// 与 CLI init 相同的收尾：远端接入（下载+验证）或全新建仓 + TTL 记忆。
-/// 初始化探测（D25 交互对齐）：授权/绑定后建仓/复用并拉取远端状态，
-/// 存入 `pending_init`——密码表单由前端按 `has_data` 决定语义后再调
-/// [`init_finish`]。
-fn init_probe(sh: &Shared, remote: Option<&str>, github_repo: Option<&str>) -> Result<InitStage> {
-    // 纯单机（无远端无 GitHub）：跳过授权与探测，直接返回 has_data=false
-    if remote.is_none() && github_repo.is_none() {
-        let mut g = enter(&sh.inner);
-        g.pending_init = Some(crate::PendingInit {
-            repo_id: String::new(),
-            token: String::new(),
-            head: None,
-        });
+/// 初始化探测（D25 交互对齐；D75 gist 形态）：绑定校验通过后拉取
+/// 远端状态，存入 `pending_init`——密码表单由前端按 `has_data` 决定
+/// 语义后再调 [`init_finish`]。
+fn init_probe(sh: &Shared, remote: Option<&str>) -> Result<InitStage> {
+    // 纯单机（无远端）：跳过校验与探测，直接返回 has_data=false
+    let Some(gist_id) = remote else {
+        {
+            let mut g = enter(&sh.inner);
+            g.pending_init = Some(crate::PendingInit {
+                gist_id: String::new(),
+                token: String::new(),
+                head: None,
+            });
+        }
         return Ok(InitStage::ProbeDone {
             has_data: false,
-            repo: String::new(),
+            gist: String::new(),
         });
-    }
+    };
+    // 令牌已在绑定校验阶段（establish_binding）入库
     let token = github::keychain_token(&sh.dirs)?
         .ok_or_else(|| Error::Usage("Binding is missing; redo the setup".into()))?;
-    let login = github::api_login(&token)?;
 
-    // owner 恒等于授权账号（归属校验 fail fast）
-    let (owner, name): (String, String) = match (remote, github_repo) {
-        (Some(url), _) => match myapikey_core::remote::parse_github_repo(url) {
-            Ok(id) => {
-                let (o, n) = id.split_once('/').expect("guaranteed one slash");
-                (o.to_string(), n.to_string())
-            }
-            _ => (login.clone(), url.to_string()),
-        },
-        (_, Some(name)) => (login.clone(), name.to_string()),
-        _ => (login.clone(), sh.config().default_repo_name),
-    };
-    if owner != login {
-        return Err(Error::Usage(format!(
-            "repo owner `{owner}` does not match your GitHub account (`{login}`)."
-        )));
-    }
-    let repo_id = format!("{owner}/{name}");
-
-    let _url = github::api_ensure_repo(&token, &owner, &name)?;
-    println!("Sync repository ready (private): https://github.com/{repo_id}");
-
-    let gh = sync::open_remote(&repo_id, &token)?;
+    let gh = sync::open_remote(gist_id, &token)?;
     let gh_dyn: &dyn myapikey_core::remote::SyncStore = &gh;
     let head = gh_dyn.fetch_head()?;
     let has_data = head.is_some();
@@ -1758,14 +1562,14 @@ fn init_probe(sh: &Shared, remote: Option<&str>, github_repo: Option<&str>) -> R
     {
         let mut g = enter(&sh.inner);
         g.pending_init = Some(crate::PendingInit {
-            repo_id: repo_id.clone(),
+            gist_id: gist_id.to_string(),
             token: token.clone(),
             head: head.map(|h| (h.sha, h.bytes)),
         });
     }
     Ok(InitStage::ProbeDone {
         has_data,
-        repo: repo_id,
+        gist: gist_id.to_string(),
     })
 }
 
@@ -1784,7 +1588,7 @@ pub fn init_finish(sh: &Shared, passphrase: &str) -> Result<InitStage> {
     let Some(p) = pending else {
         return Err(Error::Usage("no initialization in progress".into()));
     };
-    // 新设密码(远端空仓库/单机)硬性校验长度;接入分支的密码是既有
+    // 新设密码(远端空 gist/单机)硬性校验长度;接入分支的密码是既有
     // 事实(旧密码解密远端),不做此校验
     if p.head.is_none() {
         vault::validate_passphrase(passphrase)?;
@@ -1803,7 +1607,7 @@ pub fn init_finish(sh: &Shared, passphrase: &str) -> Result<InitStage> {
             let records = data.alive_records().count();
             sync::atomic_write_vault(&sh.dirs, bytes)?;
             let mut cfg = sh.config();
-            cfg.remote_repo = Some(p.repo_id.clone());
+            cfg.remote_repo = Some(p.gist_id.clone());
             cfg.save(&sh.dirs)?;
             // 接入 = 本地与远端一致：统一走 mark_synced 记账（含
             // last_sync_at——此前手写漏了这个字段，绑定即同步却显示 never）
@@ -1820,17 +1624,17 @@ pub fn init_finish(sh: &Shared, passphrase: &str) -> Result<InitStage> {
                 refresh: false,
             })
         }
-        // 远端空仓库 → 以该密码加密空 vault 上传基线
-        None if !p.repo_id.is_empty() => {
+        // 远端空 gist → 以该密码加密空 vault 上传基线
+        None if !p.gist_id.is_empty() => {
             sh.dirs.ensure_dirs()?;
             let bytes = vault::encrypt(&VaultData::empty(), passphrase)?;
             sync::atomic_write_vault(&sh.dirs, &bytes)?;
-            let gh = sync::open_remote(&p.repo_id, &p.token)?;
+            let gh = sync::open_remote(&p.gist_id, &p.token)?;
             let gh_dyn: &dyn myapikey_core::remote::SyncStore = &gh;
             let message = format!("sync: {}, 0 records", chrono::Utc::now().to_rfc3339());
             let sha = gh_dyn.put_blob(&message, &bytes, None)?;
             let mut cfg = sh.config();
-            cfg.remote_repo = Some(p.repo_id.clone());
+            cfg.remote_repo = Some(p.gist_id.clone());
             cfg.save(&sh.dirs)?;
             // 基线上传 = 本地与远端一致：统一记账
             sync::mark_synced(&sh.dirs, &mut cfg, sha);
@@ -2312,11 +2116,14 @@ mod tests {
                 (None, None) => true,
                 _ => false,
             };
-            assert!(
-                cas_ok,
-                "CAS 前置不符: 远端 {:?} vs 期望 {expect_sha:?}",
-                head.as_ref().map(|h| &h.sha)
-            );
+            // 测试 mock 的 CAS 前置不符 = 被测代码缺陷：Err 上抛后在测试
+            // 断言处 unwrap/panic，效果等同 assert! 且不触发 panic_in_result_fn
+            if !cas_ok {
+                return Err(myapikey_core::Error::Usage(format!(
+                    "test MemRemote: CAS precondition mismatch: remote {:?} vs expected {expect_sha:?}",
+                    head.as_ref().map(|h| &h.sha)
+                )));
+            }
             let n = {
                 let mut p = self
                     .pushes
@@ -2469,9 +2276,6 @@ mod tests {
             InitStage::ProbeDone { .. } => {
                 init_finish(&sh, PASS).expect("init_finish 失败");
             }
-            InitStage::DeviceCode { .. } => {
-                panic!("无 GitHub 时不应出现设备码阶段")
-            }
             InitStage::Done { .. } => {
                 panic!("无既有令牌时不应直接完成初始化")
             }
@@ -2538,9 +2342,6 @@ mod tests {
             } => {
                 assert!(!joined);
                 assert_eq!(records, 0);
-            }
-            InitStage::DeviceCode { .. } => {
-                panic!("无 GitHub 时不应出现设备码阶段")
             }
         }
         assert!(sh.dirs.is_initialized(), "初始化后应可检测到");
@@ -2734,6 +2535,52 @@ mod tests {
             "错误应说明单机模式无远端：{err}"
         );
         assert_eq!(list_view(&sh).unwrap().len(), 1, "本地数据不受影响");
+    }
+
+    /// 遗留仓库绑定的视图折叠回归（2026-12-18 用户真机命中）：D74 前
+    /// 的 `owner/name` 绑定升级后仍留在 config 里，视图层若原样上送，
+    /// 前端会把它拼成 `gist.github.com/<owner>/<name>` 的无效链接——
+    /// 设置页出现「假 gist 链接」。按 2026-11-10「用户只感知绑定与
+    /// 未绑定两态」，非 gist 形态必须折叠为未绑定。
+    #[test]
+    fn legacy_repo_binding_folds_to_unbound() {
+        let sh = shared("legacy-fold");
+        let _guard = home_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // 初始化（纯单机），再手工写入遗留绑定（模拟升级后的存量 config）
+        match init_start(&sh, None, None).expect("init 失败") {
+            InitStage::ProbeDone {
+                has_data: false, ..
+            } => {
+                init_finish(&sh, PASS).expect("init_finish 失败");
+            }
+            _ => panic!("单机初始化应返回 ProbeDone"),
+        }
+        let mut cfg = sh.config();
+        cfg.remote_repo = Some("Haaaatcher/myapikey-vault".into());
+        cfg.save(&sh.dirs).expect("写配置失败");
+
+        // 设置视图折叠：remote 为 None → 前端渲染「未绑定 + 绑定 gist」
+        assert!(
+            settings_view(&sh).expect("读设置失败").remote.is_none(),
+            "遗留仓库绑定必须折叠为未绑定"
+        );
+        // 状态视图同折叠（主界面 chip 不显示已绑定）
+        assert!(
+            status_view(&sh).expect("读状态失败").remote.is_none(),
+            "状态视图对遗留绑定同样折叠"
+        );
+
+        // 合法 gist id 不受折叠影响——绑定后的正常呈现形态
+        cfg.remote_repo = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.save(&sh.dirs).expect("写配置失败");
+        assert_eq!(
+            settings_view(&sh).expect("读设置失败").remote.as_deref(),
+            Some("0123456789abcdef0123456789abcdef"),
+            "合法 gist 绑定应照常呈现"
+        );
     }
 
     /// 视图时间戳回归（2026-11-16 用户真机命中）：`updated_at` 必须是带

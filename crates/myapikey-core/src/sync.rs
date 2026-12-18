@@ -1,31 +1,29 @@
-//! 同步引擎（D25）：GitHub Contents API 直连，单文件 CAS 同步。
+//! 同步引擎（D25 状态机；D74 起远端存储 = GitHub secret gist）。
 //!
-//! 取代 git 协议（M4）。远端状态 = 一个 blob sha；本地状态 = vault
-//! 密文 + config 的 `last_sync_sha`（与远端一致的最后时点）与
-//! `push_pending`（本地有未推送修改）。三个基本场景：
+//! 远端状态 = 一个 head 标记；本地状态 = vault 密文 + config 的
+//! `last_sync_sha`（与远端一致的最后时点）与 `push_pending`（本地有未
+//! 推送修改）。三个基本场景：
 //!
 //! 1. **仅远端有新数据**（本地干净）：下载远端密文替换本地；
-//! 2. **双方都有新数据**（远端 sha ≠ last_sync_sha 且本地 dirty）：
+//! 2. **双方都有新数据**（远端 head ≠ last_sync_sha 且本地 dirty）：
 //!    取远端密文与本地数据在**数据层**按 LWW+墓碑合并
-//!    （[`crate::merge`]），上传合并结果；上传遇 409（同步期间远端
-//!    又变了）→ 重拉重合并（有限轮次）；
+//!    （[`crate::merge`]），上传合并结果；上传遇 CAS 冲突（仅遗留
+//!    仓库形态，D74 的 gist 形态无此分支）→ 重拉重合并（有限轮次）；
 //! 3. **仅本地有新数据**：直接上传。
 //!
 //! 上传 best-effort：保存路径上的失败收进 `push_error` 不阻塞本地保存。
-//! 同步单文件上限 1MB（GitHub Contents API 硬约束，D31）：超限上传在
-//! [`push_one`] 收口处报错并给出路，本地保存与下载不受影响。
-//! 每次 PUT 在远端产生一个 git commit（message 透传），GitHub 网页
-//! 历史照旧可见。
+//! 同步单文件上限 1MB（`MAX_SYNC_VAULT_BYTES`）：超限上传在 [`push_one`]
+//! 收口处报错并给出路，本地保存与下载不受影响。
 //!
 //! 本地无 git 仓库：`<config_dir>/repo/.git`（旧版遗留）在首次同步时
-//! 清理（历史在远端仓库，本地纯冗余）。
+//! 清理（历史在远端，本地纯冗余）。
 
 use crate::config::AppConfig;
 use crate::error::{Error, Result};
 use crate::merge::merge_vaults;
 use crate::model::VaultData;
 use crate::paths::AppDirs;
-use crate::remote::{GitHubStore, RemoteHead, SyncStore};
+use crate::remote::{GistStore, RemoteHead, SyncStore};
 use crate::vault;
 
 /// 一次同步/保存的结果摘要，供 CLI/GUI 展示。
@@ -45,16 +43,17 @@ pub struct SyncOutcome {
     pub alive_records: usize,
 }
 
-/// 从 config 的 remote 地址与 token 组装 GitHub 同步通道。
+/// 从 config 的 remote 地址与 token 组装同步通道（D74：存储 = gist）。
 ///
 /// 返回 `None` = 未绑定远端（纯单机）。
 ///
 /// # Errors
-/// remote 地址不是 GitHub 形态。
+/// remote 地址不是 gist 形态（遗留仓库绑定不做迁移——错误信息含
+/// 重新绑定的出路）。
 pub fn open_remote(url: &str, token: &str) -> Result<Box<dyn SyncStore>> {
-    Ok(Box::new(GitHubStore {
+    Ok(Box::new(GistStore {
         token: token.to_string(),
-        repo: crate::remote::parse_github_repo(url)?,
+        gist_id: crate::remote::parse_binding(url)?,
     }))
 }
 
@@ -100,7 +99,7 @@ pub fn mark_synced(dirs: &AppDirs, cfg: &mut AppConfig, sha: String) {
 /// 禁止各自手写字段（解绑漏清 `last_sync_*` 会出现"单机模式却有上次
 /// 同步时间"的矛盾显示，2026-10-31 修复）。
 ///
-/// 只动 config 与记账；vault 文件与远端仓库由调用方决定去留，本函数
+/// 只动 config 与记账；vault 文件与远端 gist 由调用方决定去留，本函数
 /// 不碰。
 pub fn unbind_remote(dirs: &AppDirs, cfg: &mut AppConfig) {
     crate::log::info("sync", "remote unbound (sync state cleared)");
@@ -112,10 +111,12 @@ pub fn unbind_remote(dirs: &AppDirs, cfg: &mut AppConfig) {
 }
 
 /// 同步单文件大小上限：GitHub Contents API 对单文件的 1MB 硬约束
-/// （D25）。取十进制 1_000_000 而非 2^20——GitHub 的阈值按 MB 计，用
-/// 较小值确保护栏必然先于 GitHub 的拒绝触发，用户看到的是我们的明确
-/// 出路而非一条语焉不详的原始 4xx。本地磁盘无此约束：护栏只挡同步，
-/// 不限制本地保存（vault 写盘刻意不检查）。
+/// （D25；D74 起 gist 文件上限 10MB 远宽于本护栏，保留 1MB 是因为
+/// 现行密文规模下用户无需感知体积，且内联读取走 raw_url 兜底的链路
+/// 不必被无谓触发）。取十进制 1_000_000 而非 2^20——GitHub 的阈值按
+/// MB 计，用较小值确保护栏必然先于平台的拒绝触发，用户看到的是我们
+/// 的明确出路而非一条语焉不详的原始 4xx。本地磁盘无此约束：护栏只挡
+/// 同步，不限制本地保存（vault 写盘刻意不检查）。
 pub const MAX_SYNC_VAULT_BYTES: usize = 1_000_000;
 
 /// 上传前的大小护栏：密文超过 [`MAX_SYNC_VAULT_BYTES`] 时拒绝上传。
@@ -467,8 +468,10 @@ pub fn migrate_legacy_git(dirs: &AppDirs, cfg: &mut AppConfig) {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|u| !u.is_empty());
-    if let Some(Ok(repo)) = url.as_deref().map(crate::remote::parse_github_repo) {
-        cfg.remote_repo = Some(repo);
+    // D74 起绑定值不再经 parse（gist-only）：git 时代抢救出的 URL 原样
+    // 入 config，合法性在 open_remote 处统一裁决（非 gist 给重新绑定出路）
+    if let Some(url) = url {
+        cfg.remote_repo = Some(url);
         let _ = cfg.save(dirs);
         // 抢救成功才清理 .git；失败保留待下次重试——
         // 无 git 命令的环境里贸然删除 = 绑定永久丢失
@@ -755,10 +758,13 @@ mod tests {
 
         migrate_legacy_git(&dirs, &mut cfg);
 
+        // D74 修订：抢救出的 URL 原样入 config（绑定值合法性在
+        // open_remote 处统一裁决——git 时代的仓库地址会得到「重新绑定
+        // gist」的明确出路，不再做归一化/迁移）
         assert_eq!(
             cfg.remote_repo.as_deref(),
-            Some("someone/vault"),
-            "remote 地址应被抢救并归一化"
+            Some("https://github.com/someone/vault.git"),
+            "remote 地址应被抢救原样落 config"
         );
         assert!(!dirs.repo_dir.join(".git").exists(), ".git 应被清理");
 

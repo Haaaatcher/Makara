@@ -12,11 +12,12 @@
 //! | [`merge`] | 多设备记录合并：按 `updated_at` 的 last-write-wins + 删除墓碑 |
 //! | [`paths`] | 各操作系统上的目录布局，支持 `MYAPIKEY_HOME` 覆盖（测试/便携用途） |
 //! | [`config`] | 非敏感配置（`config.toml`）：墓碑保留期、自动推送开关等 |
+//! | [`net`] | 统一 HTTP 客户端工厂 + 进程级网络代理（D71，全部出网流量生效） |
 //! | [`lock`] | 实例文件锁：防止 CLI 与 GUI 同时写坏 vault |
 //! | [`keychain`] | 系统凭据库（记住解锁密码）的读写封装 |
-//! | [`store`] | 本地 git 仓库管理（`git init` / commit / remote），通过 shell 调用系统 git |
+//! | [`store`] | 本地 vault 存储的文件布局常量与 URL 校验 |
 //! | [`subprocess`] | 子进程启动工具：Windows GUI 下消除子进程控制台闪窗 |
-//! | [`sync`] | 同步引擎：fetch → 解密合并 → commit → push |
+//! | [`sync`] | 同步引擎：拉取 → 解密合并 → 上传（secret gist） |
 //! | [`probe`] | key 有效性探测：按协议调用 `GET /models` |
 //! | [`check_cache`] | 校验结果的本地缓存（不参与同步） |
 //! | [`supply`] | 生态适配（D59）：把记录供给到各 AI 工具的配置文件（Target 抽象） |
@@ -38,6 +39,7 @@ pub mod lock;
 pub mod log;
 pub mod merge;
 pub mod model;
+pub mod net;
 pub mod paths;
 pub mod probe;
 pub mod remote;

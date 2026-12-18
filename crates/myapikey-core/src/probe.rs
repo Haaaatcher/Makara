@@ -86,18 +86,33 @@ pub fn probe(record: &Record) -> (CheckStatus, Option<u16>) {
 
 /// 共享 blocking 客户端（连接池 + TLS 会话复用，2026-10-31 审查可选
 /// 采纳：此前每条探测新建客户端，批量探测对同一主机的并发全都要重新
-/// 握手）。探测遵循系统代理环境变量（reqwest 默认行为）。
+/// 握手）。
+///
+/// D71 起 probe 参与全局网络代理（作用域 = 全部出网流量）：缓存以当前
+/// 代理配置（[`crate::net::current`]）为键——代理配置变更即重建（OnceLock
+/// 表达不了运行时可变），代理不变时连接池照常复用；构建走 [`crate::net`]
+/// 工厂，探测因此继承「显式配置 > 环境变量 > 直连」的统一优先级。
 fn client() -> reqwest::blocking::Client {
-    static SHARED: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .timeout(TIMEOUT)
-                .build()
-                // 构造失败极端罕见（如 TLS 后端初始化失败），退化为无自定义配置
-                .unwrap_or_else(|_| reqwest::blocking::Client::new())
-        })
-        .clone()
+    /// 缓存 = (构建时的代理配置, 客户端)；代理配置 None 记为 None 作键
+    static SHARED: std::sync::RwLock<Option<(Option<String>, reqwest::blocking::Client)>> =
+        std::sync::RwLock::new(None);
+    let key = crate::net::current();
+    {
+        let cached = SHARED
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cached.as_ref().is_some_and(|(k, _)| *k == key) {
+            return cached.as_ref().map(|(_, c)| c.clone()).unwrap();
+        }
+    }
+    let client = crate::net::blocking_client(TIMEOUT)
+        // 构造失败极端罕见（如 TLS 后端初始化失败），退化为无自定义配置
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    // 并发重建时后写者胜，两线程各自拿到可用客户端，无害
+    *SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, client.clone()));
+    client
 }
 
 /// OpenAI 协议探测。URL 构造逻辑独立成纯函数以便测试（见 [`openai_candidate_urls`]）。

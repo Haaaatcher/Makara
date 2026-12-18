@@ -1,20 +1,20 @@
 # Makara 设计文档
 
-> 版本：v1.2.1
-> 日期：2026-11-19
-> 状态：v1.3.1 发布中（M0–M5 完成，M6 生态适配 D59–D70）
+> 版本：v1.3.1（已发布）；D71–D75 已实现，待发版
+> 日期：2026-12-19
+> 状态：M0–M6 完成并发布；D71–D75（客户端网络代理、secret gist 同步、自备 Token 授权）已实现，待随下一版本发布
 
 ---
 
 ## 1. 概述
 
-Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与同步工具。用户把成对的 `(base_url, api_key)` 记录进来，工具负责加密存储，并通过用户自己的 GitHub 私有仓库在多台设备间同步。同时提供终端（CLI）和窗口（GUI）两种使用形态。
+Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与同步工具。用户把成对的 `(base_url, api_key)` 记录进来，工具负责加密存储，并通过用户自己的 GitHub secret gist 在多台设备间同步。同时提供终端（CLI）和窗口（GUI）两种使用形态。
 
 ### 1.1 核心场景
 
 1. 用户在某个 AI 平台（OpenAI / Anthropic 官方，或任何兼容两家协议的三方平台/网关）拿到了 base_url 和 api key；
 2. 在任意一台设备的 Makara 中记录这条信息（选择协议只是个用户手填的标签，不做自动推断）；
-3. 保存时自动加密，并同步到用户的私有 GitHub 仓库；
+3. 保存时自动加密，并同步到用户的 secret gist；
 4. 其他设备拉取后，输入解锁密码即可解密使用；
 5. 可选：对记录发起"key 是否有效"的校验（调 `/models` 端点）。
 
@@ -22,7 +22,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 
 - ❌ 不做 key 前缀识别 / 协议自动推断（三方平台不守约定，无意义）
 - ❌ 不做 key 生命周期管理（创建/轮换/撤销等 Admin API 操作）
-- ❌ 不做代理 / 网关 / 请求转发
+- ❌ 不做 AI 请求的代理 / 网关 / 请求转发（数据面转发；客户端访问 GitHub 的**网络代理设置**是另一回事，D71 已做）
 - ❌ 不做团队共享、权限管理
 - ❌ 不做 TOTP 之类的动态口令
 - ❌ 不做 GUI 应用内部存储的凭证供给（Cursor / Cline / Cherry Studio 等的 SQLite / state.vscdb——D59 划定，这类场景降级为剪贴板 + 设置指引）
@@ -47,7 +47,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D10 | vault 格式自研（Argon2id + AES-256-GCM + 版本/AAD 头） | 30 行格式换完全可控的演进与防降级 |
 | D11 | 命令同时提供长名 `myapikey` 与短名 `makara` | 同一实现，两个 bin 入口 |
 | D12 | GUI 首发只做 Windows；Linux/macOS 暂时 CLI-only | 集中火力；Tauri 代码保持跨平台，后续可补齐 |
-| D13 | GitHub 一键初始化：~~`makara init --github [仓库名]`~~ → **收敛为 `makara init [仓库]` 交互式**（无参询问是否同步、仓库名预填；带参跳过询问），OAuth Device Flow（RFC 8628）鉴权后自动创建/识别私有仓库；token 存 OS 凭据库（account=`github`），以 Bearer 头走 REST API；**poll 表单必带 `scope=repo`（2026-10-30 根因修复：缺失则颁发零权限令牌）** | 免去用户手动建仓库+复制 URL；browser 授权一次即可 |
+| D13 | **⚠ 2026-12-10 被 D75 取代（Device Flow 与自动创建均移除）**。GitHub 一键初始化：~~`makara init --github [仓库名]`~~ → **收敛为 `makara init [仓库]` 交互式**（无参询问是否同步、仓库名预填；带参跳过询问），OAuth Device Flow（RFC 8628）鉴权后自动创建/识别私有仓库；token 存 OS 凭据库（account=`github`），以 Bearer 头走 REST API；**poll 表单必带 `scope=repo`（2026-10-30 根因修复：缺失则颁发零权限令牌）** | 免去用户手动建仓库+复制 URL；browser 授权一次即可 |
 | D14 | GUI 外观设置：主题（明亮/暗黑/跟随系统，CSS 变量双主题 + `prefers-color-scheme` 监听）与界面语言（中文/英文，前端字典 i18n，默认跟随系统语言）。两项均为**本机 UI 偏好**，存 localStorage（不进 config.toml、不参与同步）。CLI 语言策略不变（默认英文） | 主题/语言是设备级个人偏好，随仓库同步会强加给其他设备；localStorage 零后端改动、零敏感面（2026-10-24 决议） |
 | D15 | 窗口与进程策略（2026-10-25 需求）：**托盘常驻**（关闭/最小化均收进系统托盘，会话保活；托盘菜单 显示/退出，显式退出才结束）；**单实例**（tauri-plugin-single-instance，二次启动聚焦已有窗口）；**启动状态跟随上次**：上次未锁定退出且记住的密码在有效期内 → 静默恢复解锁；锁定（手动/自动，会清记忆）或过期 → 必须输入主密码 | 托盘保活让"恢复到上次状态"无需把主密码落盘（明文永不写文件是铁律） |
 | D16 | 应用内更新（2026-10-25）：GUI 集成官方 `tauri-plugin-updater`，更新源为 GitHub Releases 的 `latest.json`（`scripts/make-latest-json.py` 生成），安装包 Ed25519 签名；设置页手动检查、下载验签、静默安装、重启。**token 失效自愈闭环（2026-10-26）**：设置页「重新授权 GitHub」走设备流刷新 token（不重建 vault）。**破坏性守卫**：Release notes 首行 `[breaking]` 标记或主版本号提升 → 拒绝自动安装，引导手动升级。CLI 不做自替换：`makara update` 检查后提示 `cargo install --git <repo> --tag <v> myapikey-cli` 升级命令。**⚠ 2026-11-11 被 D40 修订：CLI 改为零依赖自更新（Release 附件下载 + rename 替换），cargo 指引废弃——它要求用户装 Rust 工具链，与大众产品定位背离** | 普通更新零门槛（管 key 的工具要能及时拿到修复）；签名防中间人是凭证管理器的安全底线 |
@@ -61,11 +61,11 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D30 | **提示词简约六则**（2026-10-31 用户定调"简约是设计风格"）：一句一事；删可推断；动词开头；错误 = 现象 + 出路；术语统一；双语各自成文。细则见 AGENTS.md「代码风格 · 提示词」 | 啰嗦的提示词让用户找不到重点 |
 | D31 | **同步单文件大小护栏**（2026-11-01）：全部上传路径经 `push_one` 唯一收口，put_blob 前检查密文 ≤ `MAX_SYNC_VAULT_BYTES`（1_000_000 字节，十进制取小值，确保先于 GitHub 硬限制触发）；超限报 "vault is too large to sync" + 清理出路；本地保存与下载不受影响 | 1MB 是 GitHub Contents API 的硬约束（D25）；超限时 GitHub 的原始 4xx 语焉不详，护栏把失效模式变成可执行的出路 |
 | D32 | **解锁密码语义统一**（2026-11-03 用户定调）：**解锁密码 = 主密码**（英文统一 `passphrase`），用户只感知解锁密码，不感知 vault 加密密钥；「记住密码时长」设置删除，**唯一时间参数 = 自动锁定**（`auto_lock_minutes`，分钟；GUI 以预设档位下拉呈现：5/10/15/30 分钟、1/4/8 小时、永不，存量值就近归档）：解锁成功/持续使用 → 记住副本滚动续期至 `now + N 分钟`（重启时未到期 = 免输恢复解锁，机制保留为实现细节）；空闲到期或手动锁定 = 清会话 + 清副本；**0 = 永不锁定**（副本不过期）；`remember_days` 字段删除（旧 config.toml 字段被 serde 忽略）；`makara passwd unset` 删除，语义并入新命令 `makara lock`；`remember.json` 结构不变；设置保存时若会话解锁中**立即按新时长重写记住副本**（2026-11-04 修复：只改配置不动副本，旧 TTL 过期后重启撞密码要求，「永不」形同虚设）。**长度硬性限制 8–128 字符**（2026-11-04 用户要求，`vault::validate_passphrase` 三层校验） | 「记住密码时长」与「自动锁定」是同一心智的两个参数，并存让用户困惑；主密码不再以可逆副本形式长期驻留（TTL 随使用滚动）；vault 加密机制（Argon2id 派生、多设备同密码、忘记不可恢复）完全不变 |
-| D35 | **授权模型定稿：OAuth App + 令牌永不过期**（2026-11-04，GitHub App 迁移路线与「开启过期 + 自动续期」路线均告失败/放弃后用户拍板）。根因链：用户的 OAuth App「MakaraApp」开启令牌过期后，刷新请求被 GitHub 拒绝（`incorrect_client_credentials`，实测探测证实）——**GitHub 对 OAuth App 的刷新要求携带 `client_secret`**（GitHub App 才免 secret），桌面应用保管/传递 secret 不安全也不现实。最终形态：OAuth App **关闭** Expire user authorization tokens → device flow 一次性授权 → 令牌永不过期，无刷新环节；撤销授权/用户手动撤销才需重新授权。`incorrect_client_credentials` 的出现含义即"刷新请求对当前 App 配置不合法"（探测手法：假令牌直打刷新端点）；GitHub App 迁移路线（建 App+配权限+安装+换 client_id）因配置转嫁最终用户而放弃（D34 交付版即可用）。**⚠ 2026-11-10 被 D37 修订：过期实际持续生效，「永不过期」前提不成立，当前形态见 D37** | 一次性授权 + 永久令牌是桌面工具在 OAuth App 模式下的正确形态；授权成本从「建 App+配权限+安装」降回「输一次码」；刷新代码保留闲置（无 secret 场景永不触发，无害） |
+| D35 | **⚠ 2026-12-10 被 D75 取代（OAuth App 与 Device Flow 整体移除）**。**授权模型定稿：OAuth App + 令牌永不过期**（2026-11-04，GitHub App 迁移路线与「开启过期 + 自动续期」路线均告失败/放弃后用户拍板）。根因链：用户的 OAuth App「MakaraApp」开启令牌过期后，刷新请求被 GitHub 拒绝（`incorrect_client_credentials`，实测探测证实）——**GitHub 对 OAuth App 的刷新要求携带 `client_secret`**（GitHub App 才免 secret），桌面应用保管/传递 secret 不安全也不现实。最终形态：OAuth App **关闭** Expire user authorization tokens → device flow 一次性授权 → 令牌永不过期，无刷新环节；撤销授权/用户手动撤销才需重新授权。`incorrect_client_credentials` 的出现含义即"刷新请求对当前 App 配置不合法"（探测手法：假令牌直打刷新端点）；GitHub App 迁移路线（建 App+配权限+安装+换 client_id）因配置转嫁最终用户而放弃（D34 交付版即可用）。**⚠ 2026-11-10 被 D37 修订：过期实际持续生效，「永不过期」前提不成立，当前形态见 D37** | 一次性授权 + 永久令牌是桌面工具在 OAuth App 模式下的正确形态；授权成本从「建 App+配权限+安装」降回「输一次码」；刷新代码保留闲置（无 secret 场景永不触发，无害） |
 | D34 | **密码强度引擎改用 zxcvbn**（2026-11-04 用户要求"用大家都认可的"，推翻 2026-11-03 手写启发式决议）：`@zxcvbn-ts/core@4.2.0` + `language-common`（npm 运行时依赖，bundle +450KB，接受）；评分 0–4 映射四档（0/1→弱、2→中、3→强、4→极强）；**纯 zxcvbn 标准，不注入本地语料**（用户定调）——拼音组合等英文词库覆盖不到的模式按其原判输出（如 woaini1314→强、23571113→中，属标准的客观判断）。`passStrength` 仅做映射，手写规则（黑名单/序列/字符类）全删 | 自己制定规则不如用公认标准：手写启发式实测漏评质数拼接（23571113 评「中」）；长度硬性限制（D32）已保证进入评价的密码长度合法 |
 | D33 | **设置页即时保存**（2026-11-04 用户要求）：「保存设置」按钮删除，配置改完即生效——锁定档位/自动推送**变更即写**、远端地址**失焦/回车提交**（输入过程不触发）；清空地址 = 本机停止同步（保留 GitHub 授权），确认框防误触、取消回填原值；锁定/推送保存时远端用「已保存基准」值，避免地址框编辑中的半输入被一并写入；主题/语言维持本机即时生效（D14）；非法地址标错不落库 | 两步操作（改 + 点保存）与单参数改动不成比例；显示从数据派生的原则不变（保存后 toast 反馈、失败 toast 错误） |
 | D36 | **绑定/授权原子化：失效折叠为未绑定**（2026-11-10 用户定调「绑定远程仓库和有令牌应该是一个原子，用户只感知绑定远程仓库，不感知令牌」「用户只看到未绑定，不看到授权失效」）：全产品用户可见状态收敛为**「已绑定 / 未绑定」两态**，令牌失效或缺失在一切界面（CLI 文案、GUI 引导条 / 顶栏 chip / toast / 设置页）呈现为未绑定，不出现"授权 / 令牌 / 失效"字样。折叠点在数据层——「绑定」= `config.remote_repo` 有值 **∧** 凭据库令牌条目存在：CLI `remote_of` 无令牌按单机处理（sync 给单机引导；写操作跳过推送、本地照存，重绑后 sync 合并带上，数据无损）；`status` / `remote show` 同折叠；GUI `remote_of` / `status_view` / `diagnose` 同折叠（`settings_view` 刻意不折叠——折叠会让保存动作把 `None` 写回 config 静默解绑，设置页由前端 `bindingBroken()` 折叠渲染）；重新绑定走既有授权流程（`makara remote set <owner/repo>` / GUI「绑定仓库」），错误识别串 `is_auth_error` 收敛为 `GitHub rejected the access` 与 HTTP 状态模式 | 绑定与令牌是同一心智的原子，两态并存呈现（「已绑定」chip +「绑定失效」toast）互相打架且出路互斥；折叠后失效态自然获得未绑定的全部出路，用户零概念负担；诊断层曾谎报（令牌缺失时 `remote_bound` 写死）导致 UI 三处不一致，折叠统一从数据派生 |
-| D37 | **授权模型现状修订：过期令牌 + 内嵌 secret 自动续期**（2026-11-10 以当前状态为准修订 D35——「关闭过期」的前提实测不成立，过期持续生效，自动续期链路修复后闭环）。当前形态：OAuth App「MakaraApp」开启 Expire user authorization tokens（access token 8h 过期）→ 请求 401 → `refresh_access_token` 静默续期 → 重试。刷新端点实测**四要件**：① **client_secret 必须携带**（OAuth App 无 GitHub App 的豁免；取值三级：env `MYAPIKEY_CLIENT_SECRET` > keychain > 编译期内嵌）② `redirect_uri=http://localhost/`（须与 App 注册的 Redirect URI 一致）③ `grant_type=refresh_token`（简单值，非 urn 长形态）④ **刷新后的新 access token 必须写回凭据库**（GitHub 每次刷新轮换令牌，漏写 = 「刷新成功仍 401」）。**secret 内嵌路线**（2026-11-06 用户拍板）：仓库根 `client-secret.txt`（gitignore，永不入库）经 build.rs 注入编译期环境变量，代码侧 `env!()` 常量访问；未注入（他人构建/CI 未配置）编译仍成功，运行时回退 keychain/env。CI 经 GitHub Secrets `MYAPIKEY_CLIENT_SECRET` 注入（AGENTS 发布流程步骤 0）。失效兜底：刷新失败 → 失效条目顺手清除 → 按 D36 折叠为未绑定，重新绑定即恢复（数据无损） | 桌面应用携带 secret 的风险由「内嵌 + gitignore + CI Secrets」控制（业界同法：VS Code / GitHub Desktop），换来无需用户干预的续期闭环；四层根因（缺 secret / redirect_uri / grant_type / 新令牌落库）逐层修复的教训——刷新失败只有「刷新成功仍 401」一类表象，必须逐层实测定位 |
+| D37 | **⚠ 2026-12-10 被 D75 取代（刷新与内嵌 secret 整体移除）**。**授权模型现状修订：过期令牌 + 内嵌 secret 自动续期**（2026-11-10 以当前状态为准修订 D35——「关闭过期」的前提实测不成立，过期持续生效，自动续期链路修复后闭环）。当前形态：OAuth App「MakaraApp」开启 Expire user authorization tokens（access token 8h 过期）→ 请求 401 → `refresh_access_token` 静默续期 → 重试。刷新端点实测**四要件**：① **client_secret 必须携带**（OAuth App 无 GitHub App 的豁免；取值三级：env `MYAPIKEY_CLIENT_SECRET` > keychain > 编译期内嵌）② `redirect_uri=http://localhost/`（须与 App 注册的 Redirect URI 一致）③ `grant_type=refresh_token`（简单值，非 urn 长形态）④ **刷新后的新 access token 必须写回凭据库**（GitHub 每次刷新轮换令牌，漏写 = 「刷新成功仍 401」）。**secret 内嵌路线**（2026-11-06 用户拍板）：仓库根 `client-secret.txt`（gitignore，永不入库）经 build.rs 注入编译期环境变量，代码侧 `env!()` 常量访问；未注入（他人构建/CI 未配置）编译仍成功，运行时回退 keychain/env。CI 经 GitHub Secrets `MYAPIKEY_CLIENT_SECRET` 注入（AGENTS 发布流程步骤 0）。失效兜底：刷新失败 → 失效条目顺手清除 → 按 D36 折叠为未绑定，重新绑定即恢复（数据无损） | 桌面应用携带 secret 的风险由「内嵌 + gitignore + CI Secrets」控制（业界同法：VS Code / GitHub Desktop），换来无需用户干预的续期闭环；四层根因（缺 secret / redirect_uri / grant_type / 新令牌落库）逐层修复的教训——刷新失败只有「刷新成功仍 401」一类表象，必须逐层实测定位 |
 | D38 | **默认同步仓库名 makara-vault + 配置化**（2026-11-10 用户要求，品牌更名收尾）：`DEFAULT_REPO_NAME` 常量 myapikey-vault → **makara-vault**，并从硬编码配置化——config.toml 新增 `default_repo_name` 字段（serde 缺省 = makara-vault，旧 config 无此字段自动补齐，兼容性有测试）；init 无参绑定 / GUI 授权刷新与接管建仓 / 设备授权探测全部改读 config。**已绑定的仓库不受影响**——远端仓库名是用户的 GitHub 资产，不做迁移 | 品牌更名（2026-11-09）遗漏了默认仓名；配置化为后续按需调整留口（用户"暂时放到配置文件中，后面可能有用"） |
 | D39 | **同步仓库自动 README 防误删**（2026-11-11 用户提出：仓库只有一个数据文件，用户容易诧异误删）：`api_ensure_repo` 建仓与复用两分支统一经 `ensure_repo_readme` 确保 README.md 存在——已存在（含用户自己写的）尊重不动，缺失则写入双语说明（这是什么软件 / `vault.mkv` 是加密凭证库请勿手动编辑 / 请勿删除仓库，误删后重新绑定即可恢复，数据无损）；任何失败（无权 / 网络）只落日志不阻塞绑定主流程。老用户仓库在下一次授权刷新 / 重新绑定时自动补上 | 仓库孤零零一个 `vault.mkv` 看不出用途，是误删的高危形态；README 让仓库自解释，且不参与 SyncStore 单文件 CAS 对账（README 是仓库级说明，与 vault 同步语义无关） |
 | D40 | **CLI 零依赖自更新**（2026-11-11 用户指出 cargo 升级指引违背零依赖出发点；Release 四平台压缩包自 CI 建立起就已存在）：`makara update` 检查到新版**直接自更新，不询问**（2026-11-11 用户拍板的流程）→ 下载 Release 平台附件（`makara-<tag>-<target>.zip/.tar.gz`，行内百分比进度，core `download_asset` 逐块回调）→ 系统 tar 解压（Windows 10 1803+ 内置 bsdtar 支持 zip，POSIX 原生 tar.gz，零新依赖）→ **rename 策略替换自身**——运行中的 exe 不能覆盖但**可重命名**：自身改名 `.update-old` 备份、新二进制从同目录暂存名落位原路径，下次启动生效，落位失败回滚；非交互环境同样直接更新（进度静默、只留状态行）；无预编译包的平台给手动下载出路。配套 **release.yml 打包修复**——旧步骤还在复制已删除的 `mak`/`myapikey` 二进制（发版必失败），改单 bin `makara` 平铺打包 + `makara-` 前缀附件名（update 的 URL 构造与之强耦合，测试锁定形态） | D16「不做自替换」源于 Windows 运行中 exe 自锁，rename 策略正面解决；cargo 指引要求用户装 Rust 工具链与大众产品定位背离；完整性依赖 HTTPS + GitHub 官方源（TLS 传输 + 资产不可变），与 Homebrew 同级保障 |
@@ -84,7 +84,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D53 | **v1.2.0 发布**（2026-11-11 用户指令，发布红线获批）：版本 bump 1.2.0、五批逻辑提交、tag v1.2.0。发版过程中实战暴露并修复**两个 CI 层问题**：①runner 对 *.ubuntu.com 域名 DNS 持续故障（ubuntu-latest(26) 与 24.04 均中招，apt 装依赖必败三连）——Linux runner 固定 ubuntu-24.04 + apt 换 mirrors.kernel.org + 最终 libdbus vendored 化使 apt 步骤整步删除（D52 的 vendored 落地）；②latest.json 生成的旧品牌 glob `MyApiKey_\<v\>_*.sig` 找不到新版 `Makara_*.sig`（release job 必崩）——改 `Makara_`。发布附件 12 项齐全（四平台压缩包+各 .sha256+GUI exe/.sig/latest.json）；Release body 写入双语行为变化清单（D52 固化规则首执）；附件机制层验证（下载+sha256 逐字匹配+System32 bsdtar 解 zip 实证 makara.exe）。extract_archive 的 Windows tar 改绝对路径 System32（PATH 里的 Git Bash GNU tar 不支持 zip——本机实测抓到的 PATH 歧义风险）。`makara update` 端到端留待下一个小版本自然验证（本机已 1.2.0，检测分支显示 Up to date ✓） | 红线获批的发布全流程；发版是最佳集成测试——两个 CI 定时炸弹与一个 PATH 歧义风险全部实战暴露并修复 |
 | D54 | **M5 macOS GUI 适配方案定稿**（2026-11-12 用户拍板四项）：①**分发形态单一 dmg**（人装 = dmg；updater 机制件 `.app.tar.gz` + `.sig` 由 `createUpdaterArtifacts` 产出，**仅对 updater 启用目标生效——bundle targets 必须含 `app`**，`dmg` 本身不触发，纯 dmg 构建不产机制件且 release job 找不到签名会崩，本机实测抓到后修正）；②**应用内更新纳入**——`latest.json` 增 `darwin-aarch64` 平台键（Windows updater 只读自己的键，纯增量无感知；复用既有 Ed25519 签名密钥，无需 Apple 开发者账号）；③**窗口行为：与 Windows 一致优先 + 兼容 macOS 习惯**——关闭按钮收菜单栏托盘（D15 语义平移）、托盘左键显示主窗口、单实例聚焦已有窗口（三者与 Windows 完全一致）；**最小化走系统默认进 Dock**（唯一实质差异，「兼容 macOS 习惯」的直接推论）；**Dock 图标点击恢复窗口**（`RunEvent::Reopen`，原实现缺失）；**Cmd+Q 退出**（tauri 2 macOS 未设菜单时自动挂默认菜单，自带 Quit——2.12.5 源码核实）；④**Windows 保障条款**（结构性 + 证据性双层）：结构性 = macOS 特化一律 `#[cfg(target_os = "macos")]` 门控（Windows 编译时不存在）、`release.yml` 既有 Windows job 一行不改只新增 macOS job、`tauri.conf.json` 的 dmg target 与 icns 均平台键控（Windows 构建忽略）；证据性 = 新增 `ci.yml` 三平台推送矩阵（2026-11-12 用户拍板：每次 push/PR 自动跑 test + clippy + fmt；Linux 仅 core/CLI——GUI 需 webkit2gtk 系统头文件，会重引 D53 拔掉的 apt 依赖，GUI 证据由 macOS/Windows job 原生覆盖）：Windows 编译与行为问题在改动当时暴露，取代本地 MSVC 交叉检查（Mac 上 ring 的 C build script 需 MSVC 头文件，实测不可行）、共享逻辑测试网锁定双平台同源行为、M5 交付前 workflow_dispatch 手动构建产出 Windows 安装包真机冒烟（init → add → sync → 托盘 → 检查更新）、打 tag 前 Windows 冒烟红线不变 | dmg 单形态不造双份产物；Mac 用户只能手动重装的更新缺口必须补上；行为矩阵以「一致优先」守住双端心智一致，最小化差异是平台习惯的合理让步；Windows 保障 = 让影响不可能发生（门控/纯增量）+ 拿出不变的证据（CI 矩阵/测试网/冒烟） |
 | D55 | **接管绑定即对账 + 仓名分叉按历史遗留**（2026-11-12 用户拍板，M5 冒烟真实事件驱动）：事件——Mac GUI 走设置页绑定时的接管分支（`init_device_authorized` 已初始化 arm）**裸绑定**（只 ensure 默认仓名仓库 + 写绑定，不探测不合并），绑定后首次同步走「本地 dirty + 远端无文件」基线分支，把本机 10-23 的冒烟残留推进了**新建的** `makara-vault`；真仓库 `myapikey-vault`（D38 改名前默认名，Windows 绑定、按 D38 设计不迁移）经 GitHub API 核实**零损失**。修复：①接管分支绑定后立即 `reconcile_after_bind`（完整 sync 状态机 + 会话重载，新增私有函数，MemRemote 测试双打覆盖）；无会话（锁定态防御分支，正常入口到不了设置页）或对账失败都不回滚绑定——前者留待解锁后同步，后者下次同步如实暴露（如远端主密码不一致）；②绑定新建默认仓时**不询问**「绑新还是绑旧」——仓名分叉按历史遗留处理，用户 `makara remote set <owner/repo>` 手动修正（README 常见问题已记录，含钥匙串首次授权说明）；③**core `sync` 本地解密延迟化**——干净本地走下载替换/幂等对账分支不再要求本地密码可解（事件第二层根因：sync 曾要求一个密码同时解两端，换绑到主密码不同的远端时，拉取路径被本地旧 vault 堵死，用户实测撞上）；dirty 分支照常解密，本地为主的基线上传分支按需解密取计数（复现测试 `adopt_remote_with_different_passphrase_on_clean_local`）；**CLI 侧配套**——sync 密码解析改 `passphrase_for_sync`（同三级来源、全程不做本地 vault 预校验，事件第三层根因：提示循环拿本地 vault 预校验，Windows 主密码被本地旧 vault 判错、永远到不了远端），TTL 续期移到 sync 成功后（失败时续期等于把错误密码再留一个周期） |
-| D56 | **GitHub 凭据改文件存储，主密码副本留钥匙串**（2026-11-12 用户拍板，钥匙串弹窗治理）：macOS 上 GitHub access/refresh token 与过期时间戳从钥匙串（3 条目）改为应用数据目录 `github-credentials.json`（unix 0600 + 临时文件原子替换），**Windows/Linux 保持 keyring 不变**（D54 保障条款：非 macOS 行为零改动，cfg 门控分叉）；主密码记住副本**留钥匙串**（「明文密码不落盘」铁律不破）。动因：钥匙串 ACL 逐条目授权 × ad-hoc 签名（每次构建新身份）= 新二进制首次触碰每条条目弹一次授权窗（用户实测 4 连弹）；gh/aws/docker/ssh 的 0600 文件实践是业界对「无稳定签名身份下的凭据存储」的成熟答案。每二进制弹窗 4 → 1（仅主密码条目）。兼容：读路径文件优先、钥匙串遗留回退（access token 命中即顺手写文件完成迁移）；**遗留钥匙串条目不主动删除**（删除同样触发弹窗，违背治理目标）——残留由用户在「钥匙串访问」手动清理或随 GitHub 侧过期；`client_secret` 遗留读取路径不动（近乎死代码）。凭据文件不参与同步（同步只上传 vault.mkv） | 钥匙串弹窗的根因是 ACL 授权模型叠加无稳定签名身份，无法在免费前提下根治「更新后重弹」；文件存储把 GitHub 凭据的弹窗面清零，主密码副本维持既有安全语义；平台分叉以 cfg 门控守住 Windows 保障条款 | 裸绑定让「绑定成立」与「数据一致」脱钩——绑定后 UI 报告的还是本地旧记录数，用户对远端落了什么毫无感知；逐仓询问打破「绑定不该让用户手动填地址」（2026-11-10 拍板）的零输入承诺；分叉属低频历史遗留且手动修法只有一条命令 |
+| D56 | （D75 起凭据文件只剩同步令牌一个字段）。**GitHub 凭据改文件存储，主密码副本留钥匙串**（2026-11-12 用户拍板，钥匙串弹窗治理）：macOS 上 GitHub access/refresh token 与过期时间戳从钥匙串（3 条目）改为应用数据目录 `github-credentials.json`（unix 0600 + 临时文件原子替换），**Windows/Linux 保持 keyring 不变**（D54 保障条款：非 macOS 行为零改动，cfg 门控分叉）；主密码记住副本**留钥匙串**（「明文密码不落盘」铁律不破）。动因：钥匙串 ACL 逐条目授权 × ad-hoc 签名（每次构建新身份）= 新二进制首次触碰每条条目弹一次授权窗（用户实测 4 连弹）；gh/aws/docker/ssh 的 0600 文件实践是业界对「无稳定签名身份下的凭据存储」的成熟答案。每二进制弹窗 4 → 1（仅主密码条目）。兼容：读路径文件优先、钥匙串遗留回退（access token 命中即顺手写文件完成迁移）；**遗留钥匙串条目不主动删除**（删除同样触发弹窗，违背治理目标）——残留由用户在「钥匙串访问」手动清理或随 GitHub 侧过期；`client_secret` 遗留读取路径不动（近乎死代码）。凭据文件不参与同步（同步只上传 vault.mkv） | 钥匙串弹窗的根因是 ACL 授权模型叠加无稳定签名身份，无法在免费前提下根治「更新后重弹」；文件存储把 GitHub 凭据的弹窗面清零，主密码副本维持既有安全语义；平台分叉以 cfg 门控守住 Windows 保障条款 | 裸绑定让「绑定成立」与「数据一致」脱钩——绑定后 UI 报告的还是本地旧记录数，用户对远端落了什么毫无感知；逐仓询问打破「绑定不该让用户手动填地址」（2026-11-10 拍板）的零输入承诺；分叉属低频历史遗留且手动修法只有一条命令 |
 | D57 | **凭据库条目改名 makara + 回退迁移 + GUI 钥匙串引导**（2026-11-12 用户拍板）：凭据库 service 名 `myapikey` → **`makara`**（产品统一命名；授权弹窗里用户看到的是条目名，旧名 `myapikey` 与产品名割裂造成困惑）。范围：主密码记住副本条目（`makara/default`，全平台）+ 非 macOS 的 GitHub 令牌条目（`makara/github` 等三条；macOS 上 D56 已改文件存储、遗留条目只读回退，回退目标同步改指旧名）。迁移语义（读路径统一）：新名 miss → 旧名 `myapikey` 回退读取 → 命中即迁入新名（写回）+ 日志留痕；**旧条目一律不主动删除**（macOS 删除触发弹窗，D56 治理同款；`forget`/`remote unset` 的清理路径对旧名条目尽力删除、失败静默——读路径授权过则删除自然免弹）。隔离 service 名 `myapikey-isolated` 不变（测试/便携条目无跨版本迁移语义）。配套：①GUI 解锁页**钥匙串引导提示条**（系统授权弹窗文案不可自定义，应用内预告补位）——后端以「当前二进制哈希 vs `build-id.txt` 记录」检测新构建，新构建首次打开时提示「点『始终允许』」，确认一次后不再显示（双语，简约六则）；②D56 缺口修复——`keychain_token_expires` 急切求值改为惰性（文件命中即不碰钥匙串，2026-11-12 弹窗排查中抓到）。证据：迁移路径 macOS 专属测试（自建条目，不碰真实凭据）、build-id 纯逻辑测试 | 新条目一旦创建即获创建者隐式授权（macOS 钥匙串机制），**迁移完成后主密码副本读路径永久免弹**——比旧名条目（历史条目，每个新构建都要重新授权）治理效果更彻底；弹窗显示条目名与产品名一致，减少「myapikey 是什么」的困惑 | 改名让既有用户的旧条目回退读取可能多弹一次（一次性，迁移读完成即终结）；Windows/Linux 令牌条目随改名静默迁移（凭据库无 ACL 弹窗成本）；`myapikey` 旧条目残留由用户手动清理（同 D56 约定） |
 | D58 | **时间显示语义统一：存储一律 UTC、展示层本地化**（2026-11-16 用户真机命中）：GUI 卡片相对时间错位 8 小时（东八区）——`RecordView.updated_at` 此前 format 成 naive UTC 串（无时区标记），前端 `new Date` 按 JS 规范把无时区串解析为本地时间，UTC 时刻被当本地钟读出整段时差；改为 RFC3339 毫秒+Z（与前端 mock 的 `toISOString()` 同形态，视图按 `updated_at` 字符串排序的字典序语义不变），附回归测试 `to_view_updated_at_is_rfc3339_utc`。同批：CLI `show` 的 Created/Updated 由无标记 UTC 输出转 `Local` 时区显示；落库 `fetch_models_with_reason`——模型列表拉取失败携带人读原因，CLI 交互降级提示「现象+出路」替代静默 None（D5 降级语义不变，2026-11-13 静默降级反馈的落地） | 跨语言边界的时间戳必须携带时区标记：JS 把 naive 串当本地时间、chrono 存的是 UTC，两侧解析语义不对称是高发坑；产品约定固化为「存储一律 UTC，展示层负责本地化」 |
 | D59 | **M6 生态适配立项：修订 D24**（2026-11-16 用户深思熟虑后推翻"永久关闭"）：**凭证供给回归路线图**，模式 = 对每个生态持续适配——core 统一 `Target` 抽象（`detect` / `status` / `apply` / `dry-run`），每生态一个实现单元，CLI 与 GUI 复用同一 core 逻辑（三端同步铁律不变）。接入顺序（最广泛 × 最简单优先）：① **Claude Code**（`~/.claude/settings.json` env 块：`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`，部分网关用 `ANTHROPIC_API_KEY`，token 风格可选）② **Codex**（`~/.codex/config.toml` + `auth.json`）③ Gemini CLI / 通用 `.env` 文件（shell export 形态仍不做，体验依赖 shell 集成）。**协议族门控**：adapter 声明可消费的协议族（D28 五值按族映射，细则实现时划定），Custom 需显式确认——依据用户手填标签，不违反"不推断"铁律。**安全细则**：仅用户显式发起（CLI `makara use <record> [--into <target>]` / GUI 记录详情页按钮；命令名避开已删的 apply/restore）；写前备份原文件 + 原子写（temp+rename）；交互默认单次确认（展示目标文件与字段路径、key 掩码），非交互 `--yes`；key 不进命令行参数 / 日志 / 错误 / 输出；项目级默认写 gitignore 的 local 变体（`.claude/settings.local.json`），写会被提交的共享变体需显式确认。**漂移防线**：每 target fixture 快照测试锁定上游 schema（变更测试先红）；每个生态接入时 ADR 补记字段路径与核对日期。**不做清单**：GUI 应用内部存储（写坏即损用户数据，降级为剪贴板 + 设置指引）、扫描导入、shell 环境变量单项供给；**不复活旧配方引擎**（D17–D23 存档不翻案，适配器是每 target 的具体实现而非通用字段映射）。**落地核对**（2026-11-16，Claude Code 首个接入）：字段路径与本次决策一致，fixture 快照测试随实现落库（core `supply` 模块） | Agent Skill 落地验证了「把 vault 凭证投入使用」的真实需求；记录与使用之间处处手抄是断裂体验；漂移成本以 fixture 测试 + 不做清单正面管理，收窄后的边界可控 |
@@ -98,6 +98,11 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D67 | **CLI 钥匙串弹窗可感知性治理**（2026-11-19 用户真机反馈：CLI 触发钥匙串授权框时终端零提示看似卡死，SSH 会话完全看不见弹窗永久挂起）：根因 = 钥匙串条目 ACL 不含当前二进制（ad-hoc 签名无稳定身份，每个新构建必弹）+ `keyring::get_password` 同步阻塞等 GUI 对话框。两项治理：①**控制台预告**（治"无提示"）——CLI unlock / passphrase_for_sync 二级来源（凭据库读取）前，macOS 上按 D57 build-id 机制预告弹窗（"点 Always Allow 同构建不再弹"），CLI 用**独立记录文件 `build-id-cli.txt`**（与 GUI 横幅的 build-id.txt 分离：两个二进制各自独立弹窗、共享记录会互相消费状态）；②**无图形会话跳过**（治"看不见"）——`keychain::headless_session()`（macOS 门控检测 `SSH_CONNECTION`）命中时 core 跳过读取（get_raw 直接 None），CLI 说明原因与出路（手动输入 / `MYAPIKEY_PASSPHRASE`）——**语义取舍（用户拍板）**：SSH 下记住密码主动失效优于无限挂死；写操作（set/delete）不读机密数据不触发授权框，不受影响；GUI 不受影响（永远有图形会话）。**治本选项不做**：主密码副本文件化（按 D56 先例可彻底消灭弹窗）推翻"明文密码不落盘"铁律，安全边界维持 | 挂死比失效糟糕得多；零反馈的同步阻塞是可用性缺陷不是安全特性；弹窗本身是 ad-hoc 签名的固有代价（有稳定签名身份即消失），提示与跳过是免费前提下的最优解 |
 | D68 | **工具选择检测前置：未检测目标显示但不可选**（2026-11-19 用户要求，CLI 与 GUI 一致）：工具菜单先做全量 `detect`——**未检测的目标照样显示**（标注 not detected / 未检测到），但**不可选**：CLI 交互菜单选中未检测项即提示"install it first"并回到菜单（登记顺序不变）；GUI 工具下拉未检测项渲染为禁用态（muted、点击无效），无任何已检测目标时 Apply 按钮同样禁用。**显式 `--into` 的软门控保留**（警告 + 确认 / `--yes` 强行）——"先配置后安装"是合法场景，不可选语义只约束选择界面，不没收显式意图。检测依据维持目录级粗检测（`~/.codex` 等，双向不可靠已知），HOME 不可得时降级为"已检测"（不因基础设施失败brick界面） | 把不可用的选项平铺为可选是假选择；可见但不可选既如实呈现生态版图，又避免用户走完全流程才发现装不上 |
 | D69 | **Codex 对齐 0.170.0（chat 移除）+ 生态版本登记制度**（2026-11-19 用户实测报错后要求：适配以各生态**最新版**为准，版本写入文档与发布说明）：①上游动态——Codex 自 2026-02 起移除 `wire_api = "chat"`（官方 discussion #7782），当前最新版 **0.170.0** 只说 Responses API，写入 chat 配置**启动即报错**；②适配修订——`wire_api` **恒写 `"responses"`**（协议映射废止），fit 门控修订：`OpenAiChat` → **No**（chat 网关记录写入必败，报错引导改标签为 openai 或换端点——写一个启动即炸的配置比拒绝更伤用户）；③**生态版本登记制度（固化为发版红线）**：每次发版以各已接入生态最新版核对适配行为，版本与核对日期写入 design.md「生态适配登记」表（§10），并在 Release notes 中说明支持的生态版本——登记表：Codex CLI **0.170.0**（2026-11-19，responses-only）· Claude Code **2.1.328**（2026-11-18 核对 env 块键名） | 上游砍协议支持是"不断适配"模式的典型冲击，登记制度让每次发版的兼容边界可查可追溯；写必败配置是对用户时间的浪费，硬拒 + 出路优于静默产出坏配置 |
+| D71 | **客户端网络代理**（2026-11-27 用户拍板）：`config.toml` 新增 `proxy_url`（设备本地，不随同步走），作用域**全部出网流量**（GitHub 同步/授权/续期/更新检查下载 + AI 平台测活/模型拉取）；优先级**显式配置 > 环境变量 > 直连**（reqwest 显式 `.proxy()` 自动抑制环境变量探测的既定语义，未配置时行为与现状一致）；支持 `http` / `https` / `socks5`（reqwest `socks` feature，无新增传递依赖）；实现 = core 统一 HTTP 工厂 `net::blocking_client`（10 处构建点归一）+ probe 共享客户端改为**以当前代理配置为键**的缓存（代理变更即重建，保留 2026-10-31 连接池优化）；GUI updater 走 tauri-plugin-updater 2.14.0 原生 `.proxy(Url)`（检查与下载均生效）；CLI `makara remote proxy [URL\|--unset]`（设置后即测连通 `api.github.com/zen`，格式校验通过才落盘）；GUI 设置页单输入框（留空 = 直连）+ 测试按钮。**「跟随系统」档不做**：同步栈（reqwest 未开系统代理特性）与应用内更新（updater 插件自带系统代理特性）机制不一致，做了两套语义——系统代理模式用户（如 Clash）在 README 故障排查引导填本机端口 | 国内直连 GitHub 不通是同步/授权/更新的硬阻断，代理是凭证管理器可用性的基础设施；「全部流量」是用户对 AI 平台也在墙外场景的拍板；设备级网络属性落 config.toml 双端共享；显式 URL + env var 兜底覆盖全部现实场景且简约 |
+| D72 | **config 前向兼容**（2026-11-27，随 D71 配套）：移除 `AppConfig` 的 `deny_unknown_fields`——新版二进制写入新字段（如 `proxy_url`）后，同机旧版二进制解析即失败，会把 config.toml 备份为 `.bad` 后以默认值运行（绑定状态看似丢失，2026-10-31 事故同型）；移除后未知字段静默容忍，代价是手改配置的拼写错误不再被拦（容忍行为由测试锁定） | 双二进制版本错位是现实场景（2026-11-19 靶机 CLI 停留旧版的教训）；解析失败触发配置重置的破坏，远大于拼写防护的价值 |
+| D73 | **代理认证**（2026-12-09 用户拍板，D71 增补；能力层面 user:pass@ URL 形态首日即支持，本条补输入体验）：①GUI 设置页地址框下「需要认证」勾选框展开**用户名 + 密码掩码框**（眼睛切换与 key 输入同款）；②CLI `remote proxy <URL> --user <U>` + `--password-stdin`，TTY 且给了 `--user` 无密码来源时**隐藏输入提示**（非 TTY 缺来源报错给出路）；密码不进命令行参数/历史；③组合编码单源 = core `net::compose` / `net::split`（url crate `set_username`/`set_password` 自动 percent-encode——`#` `/` `@` 等特殊字符密码安全 roundtrip，手拼 URL 的编码 footgun 消除；split 解码回填表单）；④**存储不变**：仍单字段 `proxy_url`（组合形态），config 格式零变化（D72 兼容面不扩大），显示一律打码（`mask_credentials` 既有）；⑤写入契约：勾选认证 → 字段优先（compose），未勾选 → URL 原样（粘贴带凭据的完整 URL 仍有效）；⑥config.toml 权限收紧 **0600**（unix 门控，存量文件下次保存时收紧，D56 github-credentials.json 文件化同款理由）；⑦**连通探活端点 zen → `/rate_limit`**（2026-12-09 用户真机命中后修订：zen 是匿名请求，计入 60 次/小时/IP 限额——共享代理出口 IP 的配额常态耗尽，测试按钮把「代理通、GitHub 限流」误报成 cannot reach；`/rate_limit` 是官方豁免计数的端点、恒返回 200，专测代理路径可达性而不受出口限流干扰） | 代理密码是现实场景（公司代理 / 付费 HTTP 代理服务），且手拼 user:pass@ 有编码坑；明文可见违背应用内掩码惯例；文件存储避开钥匙串弹窗回潮（D56/D57 治理成果）；单字段存储让 GUI/CLI/env 三通道共享同一 proxy_url 语义，低敏网络凭据不升级为钥匙串条目；探活的语义边界 = 「代理路径是否可达」，GitHub 侧限流不是代理的故障，误报会引导用户去修没坏的东西 |
+| D74 | **⚠ 2026-12-10 被 D75 修订（授权模型与「自动建 gist」撤回，其余不变）**。**同步存储迁移到 GitHub Gist**（2026-12-09 用户拍板，修订 D25/D13；动因：配置同步品类业界默认 Gist——VS Code Settings Sync、Atom sync-settings、dotfiles 工具，用户点名对齐）：①**存储 = secret gist**（`public:false`），绑定 = config `remote_repo` 存 **gist id**（接受裸 id 或 `gist.github.com` URL 归一化）；②**令牌 scope `repo` → `gist`**——`repo` 等于全部私有仓库读写（爆炸半径大），`gist` 只碰代码片段，最小权限是安全增强；`X-OAuth-Scopes` 响应头检测存量令牌 scope；③**不做迁移（2026-12-09 用户修订：已自备份数据、允许清空，明确「不做迁移适配」）**：`GitHubStore` 与迁移函数（含早稿的 `migrate_repo_to_gist` / `remote migrate`）整体移除，`parse_binding` 只接受 gist 形态；存量 `owner/name` 绑定升级后同步报错并指引重新绑定（重新绑定后本地 vault 成为新 gist 基线，数据不丢——本地始终是真相源）；④**收敛语义降级（如实声明）**：Gist API 无条件写（无 If-Match/409），SyncStore trait 形状不变、`put_blob` 的 expect_sha 在 Gist 实现中被忽略（永不返回 RemoteConflict，sync 状态机 409 循环保留给 trait 一般性与 MemStore 测试）——双设备秒级并发窗口可能互相覆盖，靠 per-record LWW + 墓碑在各设备**下次同步时自愈**（本地始终是自己数据的真相源，union 单调趋向全集）；⑤**安全叙事（如实声明）**：secret gist 隐藏不列示但「知道 URL/id 即可读」（无需令牌）——防线从「令牌+仓名」变为「URL 单独泄露 = 密文泄露」，Argon2id + AES-256-GCM 的「泄露只拿到密文、passphrase 唯一门槛」底线不变（§9）；⑥**仓库管理面整体删除**：`api_ensure_repo` / `ensure_repo_readme` / `DEFAULT_REPO_NAME` / `default_repo_name` config 字段 / GitHub App 安装流（slug、diagnose installed/repoAccessible 三态、安装引导条）——init 不再建仓起名，首次同步自动建 gist（占位 README 文件 + description "Makara vault"）；⑦vault 密文以 **base64 文本**存 gist（gist 文件是文本形态，+33% 体积）；API 内联内容上限 1MB，超限 `truncated` + `raw_url` 兜底（密文 1MB 上护栏保留）；历史经 `/gists/{id}/commits` 与 `/{sha}` 可回溯 | 业界形态对齐是用户诉求；最小权限令牌是净安全增强；零仓库管理消灭 D55 类仓名分叉问题；无 CAS 的最终收敛在「记录数极小、本地是真相源、墓碑防复活」的产品约束下自愈性成立；URL 即读的暴露面以密文+passphrase 承接，与既有威胁模型兼容；存量用户升级后需重新绑定 gist（不做迁移，用户拍板——本地数据即真相源，重绑后 sync 自动以本地 vault 建基线）；Release notes 如实说明（D52 规则） |
+| D75 | **授权模型改为「用户提供 Token + Gist ID」**（2026-12-10 用户拍板，修订 D13/D35/D37/D74 的授权与建 gist 部分；动因：同类工具（VS Code Settings Sync 等）的通行形态——两项信息由用户准备并粘贴，程序附 GitHub 官方文档指引）：①**Token = 用户自建的 personal access token**（classic token 勾 `gist` scope，或细粒度令牌的 Gists 读写权限），存 OS 凭据库（存储层沿用 D56：macOS 凭据文件、其他平台 keyring，account=`github`）；**Device Flow、OAuth App「MakaraApp」、令牌刷新、内嵌 client secret（build.rs 与 CI 注入步骤）整体移除**；②**Gist ID 必填**：secret gist 由用户在 GitHub 上自建，程序不代建（撤回 D74 的自动建 gist）；绑定值仍为归一后的 gist id；③**绑定校验**：`github::check_gist_access` 一次 `GET /gists/{id}` 同验令牌被接受（非 401）与 gist 可见（非 404/403），再判读 `X-OAuth-Scopes`——classic 令牌缺 `gist` 显式拒绝（secret gist 知道 id 即可读，否则「能读不能写」要到首次同步才 403）；头为空（细粒度令牌不带该头）放行；**校验通过前不写任何存储**；④**入口**：CLI `makara init [gist]`（交互询问 gist 地址与令牌并打印指引；非交互 `--token-stdin` 读 stdin 首行，不进命令行参数与 shell 历史）、`makara remote set <gist> [--token-stdin]`（已存令牌能访问该 gist 则复用，零输入）；GUI 初始化页与设置页共用一组「Token + Gist 地址」输入，上方是两份 GitHub 官方文档（令牌 / gist）与两个直达新建页（新建令牌页预勾 `gist` scope）；绑定失效（D36 折叠为未绑定）重走同一表单并预填现有 gist 地址；**遗留 `owner/name` 绑定在视图层（诊断/状态/设置三个视图）一律按 `parse_binding` 折叠为未绑定**——不把仓库地址呈现为 gist 链接（2026-12-18 实测：升级用户设置页出现假 gist 链接），同步路径仍报错给重绑出路；⑤**无自动续期**：令牌被拒即如实报错并指向重新绑定——GUI 启动续期线程、`auth-invalid` 事件、五处写路径的刷新重试全部移除 | 与同类工具形态一致，用户对「同步到哪、用什么身份」有完整知情与控制；不再依赖作者的 OAuth App 与随二进制分发的 secret（发布流程少一个机密，CI 少三步注入）；令牌权限仍是最小 `gist`；代价是首次绑定多两步手动准备——由官方文档指引与预勾权限的直达链接承接 |
 
 ---
 
@@ -121,13 +126,15 @@ myapikey/
 ┌─────────────────── myapikey-core（纯逻辑）───────────────────┐
 │  model      记录/元数据结构、协议五值、序列化                  │
 │  vault      Argon2id + AES-256-GCM 加解密、格式版本化          │
-│  remote     SyncStore trait（fetch_head/put_blob CAS/download）│
-│             + GitHub Contents API 实现 + 内存测试实现         │
+│  remote     SyncStore trait（fetch_head/put_blob/download）      │
+│             + GistStore 实现（无条件写）+ 内存测试实现          │
 │  sync       save_local(两阶段) → mark_synced 记账 →           │
-│             pull → merge(lww) → push（409 重拉重合并）        │
+│             pull → merge(lww) → push（Gist 无条件写）          │
 │  probe      按协议探测 /models（并发批量 probe_all），产出校验状态│
 │  search     fzf 风格模糊搜索（名称/URL/备注/协议）             │
-│  github     Device Flow、scope 可见化、凭据库读写              │
+│  github     同步令牌存取与校验、Gist 访问校验、base64           │
+│  supply     凭证供给：Target 抽象 + 各生态适配器（D59）        │
+│  net        统一 HTTP 客户端工厂 + 进程级代理装载（D71）        │
 └────────────────────────┬─────────────────────┬───────────────┘
                          │                     │
                   myapikey-cli           myapikey-gui (Tauri)
@@ -217,19 +224,23 @@ body:    AES-256-GCM(明文 = JSON 序列化的 {records: [...]})
 
 ---
 
-## 5. 同步设计（M4：GitHub Contents API 直连）
+## 5. 同步设计（M4 起 GitHub 直连；D74 起存储 = secret gist）
 
 ### 5.1 远端抽象
 
-`SyncStore` trait 三个方法承载全部同步语义：
+`SyncStore` trait 三个方法承载全部同步语义（形状不变，实现可替换）：
 
 | 方法 | 语义 |
 |---|---|
 | `fetch_head()` | 读远端当前 `(sha, bytes)`；无文件返回 `None` |
-| `put_blob(message, bytes, expect)` | CAS 上传：`expect` 为声明的远端 sha（`None`=建新）；远端已变 → 409 |
+| `put_blob(message, bytes, expect)` | 上传；**GistStore（D74）= 无条件写**（忽略 expect，永不冲突；`expect` 与 409 语义仅为 trait 一般性保留，旧 Contents API 实现已移除） |
 | `download_ref(sha)` | 取任意历史版本（预留给审计/回滚） |
 
-GitHub 实现：`GET/PUT repos/{owner}/{repo}/contents/vault.mkv`；旧版 git 时代的仓库无缝迁移（blob sha 直接复用，网页 commit 历史全保留）。测试用内存实现（`MemStore`，可注入 409 竞态）。
+**GistStore（D74 现行实现）**：`GET /gists/{id}` 读 `files["vault.mkv"]`（密文 base64 文本；API 内联上限 1MB，`truncated` 时走 `raw_url` 取全文），head sha 取 `history[0].version`；写 = `PATCH /gists/{id}`；历史 = `/gists/{id}/commits` 与 `/{sha}`。gist 由用户自行创建（D75：程序不代建）；绑定前经 `github::check_gist_access` 校验「令牌 + gist」可用。
+
+**旧 Contents API 实现已移除（D74 修订：不做迁移）**——存量 `owner/name` 绑定升级后 `parse_binding` 拒绝并指引重新绑定；重新绑定后首次 sync 走「本地为真相源」的基线上传分支（状态机分支 3/4），本地数据无损迁入新 gist。
+
+**收敛语义（D74 如实声明）**：Gist API 无条件写，秒级并发窗口内双设备可能互相覆盖；靠 per-record LWW + 墓碑，在各设备**下次同步时自愈**（本地始终是自己数据的真相源，合并结果单调趋向全部设备数据的并集）——从 CAS 强收敛松为最终收敛。
 
 ### 5.2 记账（D27）
 
@@ -243,13 +254,33 @@ save_local(记录变更) → 加密 → 原子写 vault.mkv → 置 push_pending
 ```
 
 - 阶段 1 成功即数据安全；阶段 2 失败（网络/冲突）降级为警告，`push_pending` 保证 `makara sync` 补推。
-- CAS 冲突（409）：重拉远端 → `merge_vaults` LWW 合并 → 重推，限 3 轮。
+- CAS 冲突（409，仅 trait 一般性分支；旧 Contents API 实现已移除，gist 通道不触发）：重拉远端 → `merge_vaults` LWW 合并 → 重推，限 3 轮；GistStore 形态无此分支（见 5.1 收敛语义）。
 
 ### 5.4 合并与删除
 
 - 合并单位是**记录**（按 `id`），双方都改同一条时 `updated_at` 新者胜。
 - **删除走墓碑**（`deleted_at`，保留 30 天），防止"设备 A 删了、设备 B 又复活"。
-- 记录数量极小（预期 < 100 条），单文件单 JSON 足够；仓库单文件上限 1MB（GitHub Contents API 限制，当前规模远不可及）。
+- 记录数量极小（预期 < 100 条），单文件单 JSON 足够；密文 1MB 上护栏保留（`MAX_SYNC_VAULT_BYTES`），gist 文件形态为其 base64 文本（约 1.34MB，远低于 gist 10MB 上限）。
+
+### 5.5 OAuth → Token + Gist 迁移说明（重大变更，2026-12）
+
+2026-12 的 D74/D75 是一次**破坏性的同步后端更换**，三件事同时发生：
+
+| | 旧（1.3.x 及更早的已发布形态） | 新（D74/D75 起） |
+|---|---|---|
+| 存储 | 用户私有仓库，Contents API 单文件 CAS | 用户 secret gist，Gist API 无条件写 |
+| 授权 | OAuth App「MakaraApp」Device Flow 浏览器授权 + 令牌自动续期 + 内嵌 client secret | 用户自备 personal access token（`gist` scope），粘贴绑定，无自动续期 |
+| 建 gist | 程序自动创建（占位文件 + 描述） | gist 由用户自建，程序不代建 |
+
+**对既有用户的影响**（2026-12-09 用户拍板：不做迁移适配，已自备份数据）：
+
+- 旧仓库绑定升级后失效——`sync` 报 `not a sync gist address` 并指引重新绑定；
+- 旧浏览器授权（Device Flow 令牌）随 OAuth App 整体移除而作废——新的授权模型不再经过任何 OAuth App，也不再有令牌续期链路；
+- **本地 vault 数据无损**：重新绑定后首次 `sync` 走「本地为真相源」分支，把本地数据作为基线上传到新 gist（状态机分支见 `crates/myapikey-core/src/sync.rs`；收敛语义见本节上文）。
+
+**迁移步骤**：① 在 GitHub 自建 secret gist（或复用已有）；② 创建带 `gist` scope 的 Token；③ `makara remote set <gist-url>` 粘贴 Token（脚本用 `--token-stdin`）或 GUI 设置页「绑定 gist」；④ `makara sync`。旧仓库可自行删除或留档。
+
+动机与权衡的完整记录见 ADR D74/D75；本节是面向「从旧版本升级」的汇总视图。
 
 ---
 
@@ -271,14 +302,19 @@ save_local(记录变更) → 加密 → 原子写 vault.mkv → 置 push_pending
 ## 7. CLI 设计（myapikey-cli）
 
 ```
-makara init [仓库]               # 交互初始化：无参询问是否同步（默认 Y、仓库名预填）；
-                              # 带参跳过询问；已初始化一律拒绝并引导（remote set/sync/unset）
+makara init [gist]              # 交互初始化（D75）：无参询问是否同步（默认 Y），选同步则逐项
+                              # 询问 gist 地址与 Token 并打印官方指引；带参 = gist id 或
+                              # gist.github.com URL，跳过地址询问；已初始化一律拒绝并
+                              # 引导（remote set/sync/unset）
 makara add                       # 交互添加：协议五项菜单 → 名称/Base URL/key（隐藏输入，原地重问）
                               # → 模型（逗号分隔可跳过）→ 备注；保存两阶段反馈 + 自动校验一次
-makara update                    # 联网检查新 Release，提示 cargo 升级命令
+makara update                    # 联网检查新 Release：有新版即自更新（D40/D52）——下载平台
+                              # 压缩包 + sha256 校验 + rename 替换自身；交互终端直接更新，
+                              # 非交互环境只打印下载直链
 makara search <query>            # 模糊搜索（名称 / URL / 备注 / 协议）
 makara list                      # 列表（key 掩码；含 Models 列与校验状态）
 makara show <名|#序号|id>        # 单条详情（--copy 复制 key 到剪贴板）
+makara key <名|#序号|id>         # 复制完整 key 到剪贴板（D42，key 永不打印到终端）
 makara use [名|#序号|id]        # 供给（D59）：记录写入 AI 工具配置（计划先行 + 单次确认 +
                               # 备份 + 原子写；--into claude|codex；--project 项目级 local 变体 /
                               # --shared 共享变体，--api-key 切 ANTHROPIC_API_KEY，--dry-run 只看计划；
@@ -290,32 +326,39 @@ makara use [名|#序号|id]        # 供给（D59）：记录写入 AI 工具配
 makara edit <名|#序号|id>        # 逐项修改（所见即所得：回车保留，清空后回车 = 清空）
 makara delete <名|#序号|id>      # 删除（墓碑）
 makara check [目标]              # 校验（无参 = 全部并发，8 路上限）
-makara sync                      # pull + merge + push（409 自动重拉重合并）
+makara sync                      # pull + merge + push（Gist 无条件写，无 409 分支，见 §5.1）
 makara status                    # 绑定/待推/上次同步/记录数
-makara remote set|show|unset     # 改绑（自动管令牌）/ 查看 / 解绑并清授权
+makara remote set|show|unset     # 绑定或改绑 gist（D75：交互粘贴 Token 或 --token-stdin）/
+                              # 查看 / 解绑并清除本机令牌
+makara remote proxy [URL|--unset]  # 网络代理（D71/D73）：无参查看（凭据打码）/ 设置（格式校验通过
+                              # 才落盘，保存后即测连通）/ 清除；作用域 = 全部出网流量。
+                              # 认证：--user <U> + --password-stdin（TTY 无来源时隐藏输入），
+                              # 组合 percent-encode 进 proxy_url（D73）
 makara passwd                    # 改主密码（验证旧密码 → 全量重加密 → 上传）
 makara lock                       # 立即锁定：清记住的解锁密码副本
-makara export <file>             # 明文导出（双重确认 + 0600）
+makara export [路径]             # 明文导出（双重确认 + 0600；无参 = 当前目录，D45）
 makara import <file>             # 导入（按 updated_at 新者胜）
 ```
 
-- 二进制同时安装 `myapikey`（长名）与 `makara`（短名），行为完全一致。
+- 只产出一个二进制 `makara`（D40 起平铺单 bin 打包，长名 `myapikey` 与 `mak` 已移除）。
 - 解锁顺序：`MYAPIKEY_PASSPHRASE` 环境变量（CI/容器逃生通道，**错误即退不重试**）> 系统凭据库记住的密码 > 交互输入。
+- 代理优先级（D71）：`config.toml` 的 `proxy_url`（`remote proxy` 设置）> `HTTP(S)_PROXY` 等环境变量 > 直连；显式配置时环境变量对该客户端不再生效（reqwest 既定语义）。
 
 ---
 
 ## 8. GUI 设计（myapikey-gui, Tauri 2）
 
 - **解锁页**：锁定后一律手动输入主密码（D9）；**启动状态跟随上次**（D15）。错误提示统一为"密码错误"。
-- **初始化（两阶段，2026-10-31）**：init 页无密码框（模式选择：GitHub 自动建仓 / 已有仓库地址 / 单机）→ `init_start` 授权与探测 → 返回 `ProbeDone{has_data}` → **按远端状态**显示对应密码表单（有数据 = 输入主密码接入；空仓库 = 设置新密码）→ `init_finish`。设备码页：授权码进页自动复制、后台自动轮询授权状态（完成后自动继续），手动按钮保留为失败重试入口。
+- **初始化（两阶段，2026-10-31；D75 改绑定形态）**：init 页无密码框（模式选择：通过 GitHub gist 同步 / 单机；同步模式下是「准备指引 + Token + Gist 地址」输入组）→ `init_start` 校验绑定并探测 → 返回 `ProbeDone{has_data}` → **按远端状态**显示对应密码表单（有数据 = 输入主密码接入；空 gist = 设置新密码）→ `init_finish`。设备码页已随 Device Flow 移除。
+- **绑定表单（D75）**：初始化页与设置页共用同一输入组——上方是 GitHub 官方文档指引（令牌 / gist 各一份）与直达新建页（新建令牌页预勾 `gist` scope），下方是 Token（隐藏输入）与 Gist 地址两框。设置页的「绑定 gist」进入该表单；绑定失效（D36 折叠为未绑定）走同一表单并预填现有 gist 地址，提交调 `bind_github`（校验 → 落库 → 立即对账）。
 - **搜索**（core::search 单一实现）：fzf 风格模糊匹配，子串优先、URL 剥 scheme 分词、协议参与（权重最低，D29）；1-2 字符短查询只做子串。前端带逐键竞态守卫；mock 的 TS 复刻改规则须与 Rust 同步。
 - **主列表**：记录卡片瀑布流（贪心分列，横向纵向间隔固定 10px；列数按窗口宽度 1–3 列自适应）；卡片含名称、协议族徽章（hover 显示完整形态）、彩色模型胶囊（按模型名哈希取 6 色板）、notes 引用块、校验状态点、相对时间。顶栏 chips（上次同步相对时间 / 绑定状态 / 记录数）窄窗口分级隐藏，文字永不竖排。
 - **「检测全部」**：核心层并发探测（8 路）；点击后全部 chip 进入检测中脉冲态，后端经 Tauri Channel 逐条推送结果（卡片逐个点亮），按钮显示进度计数，完成弹分类统计。
 - **编辑抽屉**：协议五项自绘下拉；每字段小标签；key 掩码输入 + 纯图标眼睛按钮（hover 提示）；模型清单彩色胶囊 + 「获取」拉取后进入**候选复选面板**（过滤/全选/清空/按勾选合并，不整表塞入）；抽屉草稿误关不丢（保存成功或锁定清除）。
 - **表单校验**：保存时全量检查所有字段，错误一次性全部行内标出（红框 + 聚焦 + 提示紧贴出错框下方）。
 - **自绘 tooltip**：全部 hover 提示走 `data-tip` 属性 + 事件委托的主题化浮层（原生 title 的黑底白字弃用）。
-- **设置页**：远端仓库（绑定态只读展示完整 GitHub URL + 「解绑」；未绑定或失效折叠态显示「未绑定」+ 「绑定仓库」按钮，D36）、自动锁定档位（D32）、修改后自动推送、日志级别、主题与语言（本机偏好，即时生效）。锁定/推送变更即写（D33）。
-- **应用内更新（D16）**：设置页检查更新，非破坏性一键升级，破坏性引导手动。
+- **设置页**：远端 gist（绑定态只读展示完整 gist URL + 「解绑」；未绑定或失效折叠态显示「未绑定」+ 「绑定 gist」按钮，D36；D75 改绑定形态）、自动锁定档位（D32）、修改后自动推送、日志级别、网络代理（D71：单输入框留空 = 直连 + 测试连接按钮，即时保存；D73：地址框下「需要认证」勾选框展开用户名 + 密码掩码框，保存时组合 percent-encode 进 proxy_url）、主题与语言（本机偏好，即时生效）。锁定/推送变更即写（D33）。
+- **应用内更新（D16）**：设置页检查更新，非破坏性一键升级，破坏性引导手动；更新链路（检查 + 下载）遵循网络代理设置（D71，插件原生 `.proxy(Url)`）。
 - **自动锁（硬锁）**：空闲 N 分钟（默认 10）销毁解密状态并清除记住的密码；初始化中间态（授权/绑定意图）一并作废。
 - **跨平台窗口行为（M5，D54）**：关闭收托盘、托盘左键唤起、单实例聚焦与 Windows 完全一致；macOS 分支——最小化走系统默认进 Dock（不藏窗）、Dock 图标点击恢复窗口（`RunEvent::Reopen`）、Cmd+Q 走系统默认菜单退出。
 - **提示词简约**：全部用户可见文案遵循简约六则（D30），GUI 中英双语各自成文。
@@ -331,21 +374,21 @@ makara import <file>             # 导入（按 updated_at 新者胜）
 
 | 项 | 措施 |
 |---|---|
-| 仓库内容 | 永远只有密文（vault.mkv） |
+| 远端内容 | 永远只有密文（vault.mkv，D74 起存 secret gist，密文 base64 文本形态）；**gist 的 URL/id 即读（无需令牌）**——URL 泄露 = 密文泄露，passphrase 是唯一门槛；令牌 scope=gist 仅碰 gist 不碰仓库（D74 最小权限）；令牌由用户自建并粘贴，不进命令行参数、不进日志，存 OS 凭据库（D75） |
 | 解锁密码 | 明文不写入任何文件；"记住"仅存于 OS 凭据库（§9.1），`makara lock` / GUI 锁定随时清除；内存中 zeroize |
 | 内存 | 派生密钥、密码用 `zeroizing` 包裹；承认 JSON 反序列化产生的明文 String 无法完全避免——文档如实声明此限制 |
-| 剪贴板 | CLI 复制后 30s 尽力清除；GUI 同（提示自动清除） |
+| 剪贴板 | GUI 复制后 30s 尽力清除（提示自动清除）；CLI 无法自动清除，复制后提示手动清理剪贴板 |
 | GitHub 令牌 | macOS 存应用数据目录 `github-credentials.json`（unix 0600、原子写，D56）；Windows/Linux 存系统凭据库；不参与同步，同步只上传 vault.mkv |
 | 并发 | 文件锁防双实例写坏 vault；写命令持写闸门互斥 |
 | 导出 | 明文导出需二次确认，文件 0600，界面警示 |
 | 找回 | 无。首次设置密码时界面显著提示"忘记=丢失全部数据" |
-| 网络 | 仅两类出站：用户配置的 base_url 校验请求、GitHub API 同步/授权。无遥测 |
+| 网络 | 仅两类出站：用户配置的 base_url 校验/模型拉取请求、GitHub API（同步与更新检查；D75 起无 OAuth 授权流量）。无遥测；全部出网流量可经用户配置的代理（D71） |
 
 ### 9.1 主密码记忆机制
 
 **首次输入成功后记住；密码验证失败或用户修改时自动失效。** 存储：OS 凭据库（keyring）——Windows Credential Manager / macOS Keychain / Linux Secret Service（无头环境自动降级为每次手动输入，`--no-default-features` 显式关闭）。
 
-- 条目：service = `myapikey`，account = `default`（主密码本体）与 `github` / `github-refresh`（GitHub 令牌）。存主密码本体而非派生密钥——KDF 参数可随版本演进。
+- 条目（D57 起）：service = `makara`（旧名 `myapikey` 条目读路径回退并自动迁入）；account = `default`（主密码本体）。GitHub 令牌：Windows/Linux 为 `makara/github` 条目，macOS 为应用数据目录的 `github-credentials.json`（D56；D75 起只剩同步令牌，无 refresh 条目）。存主密码本体而非派生密钥——KDF 参数可随版本演进。
 - 解锁流程：凭据库有密码 → 解密 vault → 成功静默进入；失败删除条目回退手动输入。
 - 修改主密码：验证旧密码 → 重加密 vault → 更新凭据库条目。
 - **威胁模型变化（如实声明）**：记住密码后，本机防线 = 操作系统登录 + 凭据库权限。防"仓库泄露 / 传输窃听 / 密文离线爆破"不变，但不再防"设备失窃且已登录"。
@@ -355,13 +398,13 @@ makara import <file>             # 导入（按 updated_at 新者胜）
 ## 10. 分发
 
 - CI（GitHub Actions）三平台矩阵：`ci.yml` 每次 push/PR 跑三平台 `cargo test` + `clippy` + `fmt`（2026-11-12 落地，D54；Linux 仅 core/CLI——GUI 需 webkit2gtk 系统头文件，见 D12）；`release.yml` 发版构建带 Rust/npm 缓存。
-- Release 产物：三平台 CLI 单二进制（各含 `myapikey` + `makara`）；GUI 安装包 **Windows（nsis）+ macOS（dmg，仅 Apple Silicon，D26/D54）**，各带 `.sig` 签名 + `latest.json`（`windows-x86_64` 与 `darwin-aarch64` 双平台键）。
+- Release 产物：四平台 CLI 压缩包（单 bin `makara`，各附 `.sha256`——Linux x64 / macOS aarch64 / macOS x86_64 / Windows MSVC，D40/D52）；GUI 安装包 **Windows（nsis）+ macOS（dmg，仅 Apple Silicon，D26/D54）**，各带 `.sig` 签名 + `latest.json`（`windows-x86_64` 与 `darwin-aarch64` 双平台键）。
 - 更新器产物链（D16）：CI secrets 注入签名密钥；`scripts/make-latest-json.py` 生成清单（带版本一致性断言）；macOS updater 机制件 `.app.tar.gz` 由 `createUpdaterArtifacts` 自动产出（D54）。
 - macOS：无 Apple 开发者账号，产物未签名/公证——CLI 与 GUI 首次运行均需 `xattr -d com.apple.quarantine <文件>`（curl 下载无此问题，README 指引）；应用内更新链路（验签）不受影响。
 - 应用图标（2026-11-19 用户反馈背景银色/透明不现代）：全套 icons 由**矢量管线**生成——原 PNG 经 potrace 4x 超采样描摹为双色 SVG（蓝描边 #0077FB + 白填充双层，`ui/public/emblem.svg`，GUI 头部共用此源），rsvg-convert 渲染 2048 位图 → Pillow 合成：macOS 样式 = 纯白（#FFFFFF）圆角矩形（本体 80.4%、圆角 22.5%，Apple 视觉）+ 透明边距；Windows 样式 = 全出血纯白方底（修复 Square 贴片透明；首版珍珠白经用户拍板改纯白）；徽标居中 64%（光学右移 2.5%）。工具链：potrace + librsvg（brew，本机开发工具）；合成脚本临时不入仓库，图标产物入库。
 - 托盘图标（D70 分策略）：独立 `icons/tray-icon.png` = 透明底品牌徽标（菜单栏深浅色协调）；应用图标维持纯白打底。`main.rs` 托盘以 `include_bytes!` 内嵌该 PNG（tauri 启用 `image-png` 特性解码），不再复用 `default_window_icon`。
 - 窗口运行时图标（2026-11-20 用户反馈定稿）：`main.rs` setup 对主窗口 `set_icon` 内嵌 `icons/window-icon.png`——Windows 语义里窗口图标同时决定**标题栏 + 任务栏**，与开始菜单同源白底圆角；透明底**只留给托盘**。Windows 任务栏不做 macOS 式遮罩留边（用户截图对比 Telegram 等满幅图标拍板）：护板**满幅 96%**、圆角 **17%**（Fluent 风格）、徽标占护板 **76%**——首版沿用 macOS 的 80.4% 护板在任务栏明显偏小。`icon.ico` 同参数重新生成（桌面快捷方式/开始菜单/任务管理器同源）。
-- 渠道：GitHub Releases（更新通道只认正式 Release）；`cargo install`、scoop/winget/homebrew 后续按需。
+- 渠道：GitHub Releases（更新通道只认正式 Release）与源码安装 `cargo install --git <repo> myapikey-cli`；scoop/winget/homebrew 后续按需。
 - CLI 更新检查（`latest_release_tag`）：端点常量 `SOURCE_RELEASES_API` 指向源码仓库现名（2026-11-20 随仓库改名同步——旧名 API 调用 301 可用，但携带失效令牌时 GitHub 直接 401 拒绝且不走重定向）；带凭据请求被 401 拒绝时**自动降级匿名重试**——版本检查是公开端点，本机令牌状态不应影响更新检查可用性。匿名限额 60 次/小时/IP 依然存在（走共享代理出口时可能 403，`NO_PROXY` 直连可绕）。
 
 ### 10.1 生态适配登记（D69 发版红线：每次发版以各生态最新版核对，版本与日期记入下表并写入 Release notes）
@@ -383,7 +426,8 @@ makara import <file>             # 导入（按 updated_at 新者胜）
 | M3 | 导入导出、应用内更新（D16）、两端模糊搜索、dialoguer 交互菜单、三批代码审查 | ✅ v1.0.0 发布（2026-10-26） |
 | M4 | 零外部依赖（D25，2026-10-29）：移除系统 git，GitHub Contents API 直连 | ✅ 2026-10-31 完成 |
 | M5 | macOS GUI 适配（D26/D54）：仅 Apple Silicon | ✅ 随 v1.2.1 发布（D54–D57 全绿） |
-| M6 | 生态适配（D59）：Target 框架 + Claude Code 首发；Codex、Gemini CLI/.env 后续逐个接入 | 📋 立项（2026-11-16） |
+| M6 | 生态适配（D59）：Target 框架；Claude Code（D59–D65）与 Codex CLI（D66–D69）已接入，Gemini CLI / 通用 .env 后续按接入顺序逐个接 | ✅ 随 v1.3.0 发布（2026-11-19） |
+| 追加 | 客户端网络代理与代理认证（D71–D73）；同步存储迁移到 secret gist 与自备 Token 授权（D74/D75） | 🔧 已实现，待发版 |
 
 ---
 

@@ -45,6 +45,11 @@ interface MockStore {
     auto_lock_minutes: number;
     /** 文件日志级别——mock 不写文件,仅字段保真供设置页交互。 */
     log_level: string;
+    /** 网络代理地址（D71，不含 userinfo）——mock 不真走代理,仅字段保真供设置页交互。 */
+    proxy_url: string | null;
+    /** 代理认证用户名/密码（D73）——mock 原样保存三字段，镜像 GUI 契约。 */
+    proxy_username: string | null;
+    proxy_password: string | null;
     /** 最近一次对账时刻（对齐真实 config.last_sync_at，sync 成功时刷新）。 */
     last_sync: string | null;
   };
@@ -68,6 +73,9 @@ function load(): MockStore {
       auto_push: true,
       auto_lock_minutes: 10,
       log_level: "info",
+      proxy_url: null,
+      proxy_username: null,
+      proxy_password: null,
       last_sync: null,
     },
   };
@@ -129,36 +137,24 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
       return ok(true as T);
     case "init_start": {
       if (s.initialized) return err("already initialized on this machine");
-      // 两阶段（对齐真实后端）：init_start 不再收主密码。
-      // solo 模式直接返回探测结果（远端无数据 → 前端显示设置密码表单）；
-      // GitHub 模式返回设备码阶段，便于在浏览器里目检授权页。
-      if (args?.github_repo) {
+      // 两阶段（对齐真实后端）：init_start 不收主密码。
+      // 单机模式直接返回探测结果（远端无数据 → 前端显示设置密码表单）；
+      // 同步模式 = Token + Gist ID（D75）：缺任一项即报错，置
+      // mak-mock-remote-has-data 可模拟“远端已有保险库”，预览接入表单
+      // （密码须与 mak-mock-remote-pass 一致，默认 "remote"）。
+      if (args?.remote) {
+        if (!String(args?.token ?? "").trim()) {
+          return err("the GitHub token is missing.\n  Paste a token with the `gist` scope");
+        }
         localStorage.setItem("mak-mock-pending-remote", "1");
-        return ok({ stage: "device_code", user_code: "AB12-CD34", verification_uri: "https://github.com/login/device" } as T);
+        return ok({
+          stage: "probe_done",
+          has_data: !!localStorage.getItem("mak-mock-remote-has-data"),
+          gist: "0123456789abcdef0123456789abcdef",
+        } as T);
       }
       localStorage.removeItem("mak-mock-pending-remote");
-      return ok({ stage: "probe_done", has_data: false, repo: "" } as T);
-    }
-    case "init_device_authorized": {
-      // mock：授权完成 → 探测。localStorage 置 mak-mock-remote-has-data
-      // 可模拟“远端已有保险库”，预览接入表单（密码须与 mak-mock-remote-pass
-      // 一致，默认 "remote"）；置 mak-mock-auth-fail 可模拟授权失败，
-      // 预览“重试”按钮路径。已初始化机器 = 授权刷新（对齐真实后端：
-      // 返回 Done{refresh:true}，绑定恢复、vault 不动）。
-      if (localStorage.getItem("mak-mock-auth-fail")) {
-        return err("authorization_pending: waiting for the user to authorize");
-      }
-      if (s.initialized) {
-        // 对齐真实后端 refresh 分支：授权刷新会把 remote 重新指向同步仓库
-        s.settings.remote = "you/myapikey-vault";
-        save(s);
-        return ok({ stage: "done", joined: false, records: s.records.length, refresh: true } as T);
-      }
-      return ok({
-        stage: "probe_done",
-        has_data: !!localStorage.getItem("mak-mock-remote-has-data"),
-        repo: "you/myapikey-vault",
-      } as T);
+      return ok({ stage: "probe_done", has_data: false, gist: "" } as T);
     }
     case "init_finish": {
       // 与真实 init_finish 对齐：接入模式以密码解密远端（不匹配即拒绝），
@@ -177,10 +173,10 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
       s.initialized = true;
       s.unlocked = true;
       s.pass = pass; // 与真实 vault 一致：解锁校验初始化/接入时用的密码
-      // GitHub 流程收尾：回写远端仓库（对齐真实后端写 config.remote_repo），
+      // GitHub 流程收尾：回写远端 gist（对齐真实后端写 config.remote_repo），
       // 使状态页显示 GitHub 模式而非单机模式；solo 流程保持 null。
       if (localStorage.getItem("mak-mock-pending-remote")) {
-        s.settings.remote = "you/myapikey-vault";
+        s.settings.remote = "0123456789abcdef0123456789abcdef";
         localStorage.removeItem("mak-mock-pending-remote");
       }
       save(s);
@@ -189,8 +185,18 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
     case "fetch_models":
       // mock：返回三个假模型（真实行为见 core::probe::fetch_models）
       return ok(["GLM-5.2", "GLM-5.1", "GLM-5-Air"] as T);
-    case "github_reauthorize":
-      return ok({ stage: "device_code", user_code: "AB12-CD34", verification_uri: "https://github.com/login/device" } as T);
+    case "bind_github": {
+      // 对齐真实后端：Token 与 Gist ID 都给出才成立；返回 Done{refresh:true}
+      // （绑定恢复、vault 不动）。置 mak-mock-token-expired 可在绑定后模拟
+      // “令牌随即失效”，预览设置页重新绑定路径
+      if (!String(args?.token ?? "").trim() || !String(args?.gist ?? "").trim()) {
+        return err("the GitHub token is missing.\n  Paste a token with the `gist` scope");
+      }
+      s.settings.remote = String(args?.gist);
+      localStorage.removeItem("mak-mock-token-expired");
+      save(s);
+      return ok({ stage: "done", joined: false, records: s.records.length, refresh: true } as T);
+    }
     case "forget_github_token":
       // 对齐真实后端：清令牌 + 解绑（一次写清）；返回是否清到了令牌
       if (s.settings.remote) {
@@ -538,12 +544,9 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
           'GitHub rejected the request (HTTP 401): { "message": "Bad credentials" } ; automatic token refresh failed too: no refresh token stored — re-authorize GitHub from the settings page',
         );
       }
-      // 调试开关：置 mak-mock-sync-404 可预览「仓库不可见」路径——引导条
-      // 应显示**安装引导**而非「授权已失效」（2026-11-04 状态错显回归）
+      // 调试开关：置 mak-mock-sync-404 可预览「同步 gist 不存在」路径
       if (localStorage.getItem("mak-mock-sync-404")) {
-        return err(
-          'repository not found or not accessible by this token (HTTP 404): { "message": "Not Found" }. If you use a GitHub App, check that it is installed and includes this repo.',
-        );
+        return err('sync gist not found (HTTP 404): { "message": "Not Found" }');
       }
       s.settings.last_sync = new Date().toISOString();
       save(s);
@@ -555,34 +558,38 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
         last_sync: s.settings.last_sync,
         alive: s.records.length,
       } as T);
-    case "github_install_url":
-      // 与 core 的 APP_SLUG_DEFAULT 同源(浏览器 mock 无后端,这里镜像)
-      return ok("https://github.com/apps/makaraapp/installations/new" as T);
     case "diagnose_github":
-      // 调试开关:置 mak-mock-app-not-installed 可模拟「App 未安装」
-      // (引导安装);置 mak-mock-app-scope-excluded 可模拟「已安装但
-      // 范围不含同步仓库」(引导调整仓库范围);置 mak-mock-token-expired
-      // 可模拟「令牌失效」(引导重新授权)——2026-11-04 引导条三态验证
-      const scopeExcluded = localStorage.getItem("mak-mock-app-scope-excluded") === "1";
-      const notInstalled =
-        !scopeExcluded && localStorage.getItem("mak-mock-app-not-installed") === "1";
+      // 调试开关:置 mak-mock-token-expired 可模拟「令牌失效」(D75:设置页
+      // 折叠为未绑定,走绑定表单重新绑定)——诊断只剩令牌有效性一问
       const tokenExpired = localStorage.getItem("mak-mock-token-expired") === "1";
       return ok({
         authorized: s.initialized,
         tokenValid: !tokenExpired,
-        installed: !notInstalled,
-        installUrl: "https://github.com/apps/makaraapp/installations/new",
         remoteBound: !!s.settings.remote,
-        repoAccessible: s.settings.remote ? !notInstalled && !scopeExcluded : null,
       } as T);
     case "get_settings":
       return ok(s.settings as T);
-    case "set_settings":
+    case "set_settings": {
+      // 代理校验镜像 core net::validate 的最小语义（scheme 白名单），
+      // 让设置页「校验失败 → toast + 回退」的交互在浏览器可预览；
+      // 真实校验单源在 core，这里只为 mock 交互保真
+      const next = (args?.settings ?? {}) as Partial<MockStore["settings"]>;
+      const proxy = typeof next.proxy_url === "string" ? next.proxy_url.trim() : "";
+      if (proxy !== "") {
+        const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(proxy);
+        const scheme = m?.[1]?.toLowerCase();
+        if (!m || !["http", "https", "socks5", "socks5h"].includes(scheme ?? "")) {
+          return err(
+            `invalid proxy URL: ${proxy} (expected e.g. http://127.0.0.1:7897 or socks5://127.0.0.1:1080)`,
+          );
+        }
+      }
       // 逐字段合并：前端 SettingsView 不含 mock 自有的 last_sync——
       // 整体替换会让保存设置后"上次同步"清零（2026-10-31 审查采纳）
-      s.settings = { ...s.settings, ...(args?.settings as Partial<MockStore["settings"]>) };
+      s.settings = { ...s.settings, ...next };
       save(s);
       return ok(undefined as T);
+    }
     case "search_records": {
       // 浏览器 mock 用 TS 复刻 core::search 的评分（仅供开发预览；
       // 真实实现只有 crates/myapikey-core/src/search.rs 一份，改规则以
@@ -599,6 +606,15 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
       return ok("0.1.0-mock" as T);
     case "check_update":
       return ok({ current_version: "0.1.0-mock", available: false, version: null, notes: null, breaking: false } as T);
+    case "proxy_test":
+      // 浏览器 mock 无真实网络栈：延迟返回成功；调试开关 mak-mock-proxy-fail
+      // 可预览失败态（设置页状态行的 warn 形态）
+      if (localStorage.getItem("mak-mock-proxy-fail")) {
+        return err(
+          "cannot reach https://api.github.com/rate_limit: error sending request for url (https://api.github.com/rate_limit): proxy connect error: Connection refused (os error 111)",
+        );
+      }
+      return ok(230 as T);
     case "apply_update":
       return ok(undefined as T);
     case "set_ui_lang":

@@ -51,7 +51,7 @@ pub enum Error {
     #[error("record not found: {0}")]
     NotFound(String),
 
-    /// 本机尚未初始化（没有 vault / git 仓库），需要先运行 `init`。
+    /// 本机尚未初始化（没有 vault 文件），需要先运行 `init`。
     #[error("not initialized yet, run `makara init` first")]
     NotInitialized,
 

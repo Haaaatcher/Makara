@@ -33,7 +33,7 @@ fn ctx() -> Result<Ctx> {
     Ok(Ctx { dirs, config })
 }
 
-/// 组装同步通道：config 里的远端仓库 + keychain 现读 token（D25）。
+/// 组装同步通道：config 里的远端 gist 绑定 + keychain 现读 token（D74）。
 ///
 /// 返回 `None` = 未绑定远端（单机模式）。
 ///
@@ -112,30 +112,7 @@ fn save_and_report(c: &mut Ctx, passphrase: &str, data: &VaultData) -> Result<()
         prompt::ok("Synced to GitHub");
         Ok(())
     };
-    // 认证失败 → 刷新令牌静默续期后重试一次（与 sync 同策略）；续期
-    // 失败时把原因并入错误——只看到 401 不知道续期为何没救场，等于
-    // 诊断线索被吞（2026-11-03 修复：原布尔封装吞掉了失败原因）
-    match run(c) {
-        Err(e) if sync::is_auth_error(&e.to_string()) => {
-            match myapikey_core::github::refresh_access_token(
-                &c.dirs,
-                &myapikey_core::github::effective_client_id()?,
-            ) {
-                Ok(_) => {
-                    myapikey_core::log::info("cli", "token refreshed; retrying command");
-                    println!("⟳ Reconnected to GitHub; retrying…");
-                    run(c)
-                }
-                Err(re) => {
-                    myapikey_core::log::error("cli", &format!("token refresh failed: {re}"));
-                    Err(myapikey_core::Error::Usage(format!(
-                        "{e} — re-bind with: makara remote set <owner/repo>"
-                    )))
-                }
-            }
-        }
-        other => other,
-    }
+    run(c)
 }
 
 // ---------------------------------------------------------------------------
@@ -144,34 +121,33 @@ fn save_and_report(c: &mut Ctx, passphrase: &str, data: &VaultData) -> Result<()
 
 /// `init`：初始化本机（交互式）。
 ///
-/// - 无参：交互询问是否同步到 GitHub 私有仓库；
-/// - 带仓库参数（`owner/name`、完整 URL 或裸名）：跳过询问直接绑定。
+/// - 无参：交互询问是否同步到 GitHub secret gist；
+/// - 带 gist 参数（gist id 或 gist.github.com URL）：跳过询问直接绑定。
 ///
-/// 同步路径自动处理：授权（有效令牌复用，否则浏览器 Device Flow）、
-/// 建仓/复用、数据对账（远端有数据 → 输入解锁密码接入，密码错误原地
-/// 重问；空仓库 → 设置新解锁密码并上传基线）。
+/// 绑定需要 Token 与 Gist ID 两样输入（见 [`resolve_binding`]），之后做
+/// 数据对账：远端有数据 → 输入解锁密码接入，密码错误原地重问；空
+/// gist → 设置新解锁密码并上传基线。
 #[expect(
     clippy::too_many_lines,
-    reason = "init 的远端探测/授权/建仓/对账编排是线性状态机,拆分会打断阅读顺序"
+    reason = "init 的远端探测/绑定/对账编排是线性状态机,拆分会打断阅读顺序"
 )]
-pub fn init(repo: Option<&str>) -> Result<()> {
+pub fn init(gist: Option<&str>, token_stdin: bool) -> Result<()> {
     let mut c = ctx()?;
     let reinit = c.dirs.is_initialized();
     // 已初始化 + 无参：无法推断意图（改绑？解绑？对账？）——引导到
     // 各自的正路，绝不静默改状态
-    if reinit && repo.is_none() {
+    if reinit && gist.is_none() {
         return Err(Error::Usage(
             "already initialized on this machine.\n  \
-             Re-bind / switch repo: makara remote set <owner/repo>\n  \
-             Unbind (standalone):   makara remote unset\n  \
+             Re-bind / switch:    makara remote set <gist-url>\n  \
+             Unbind (standalone): makara remote unset\n  \
              Reconcile with remote: makara sync"
                 .into(),
         ));
     }
 
     // ---- 同步意愿：参数直填 = 同步；无参 = 交互询问 ----
-    let wants_remote =
-        repo.is_some() || prompt::confirm("Sync to a private GitHub repository?", true);
+    let wants_remote = gist.is_some() || prompt::confirm("Sync via a GitHub gist?", true);
 
     // ---- 分支 A：纯单机（不同步）——设置新的解锁密码，零远端操作 ----
     if !wants_remote {
@@ -195,60 +171,32 @@ pub fn init(repo: Option<&str>) -> Result<()> {
         let _ = keychain::set_ttl(&c.dirs, &passphrase, c.config.auto_lock_minutes);
         prompt::ok("Initialized (standalone).");
         println!("  Vault: {}", c.dirs.vault_path.display());
-        println!("  Bind a remote later: makara remote set <owner/repo>");
+        println!("  Bind a remote later: makara remote set <gist-url>");
         return Ok(());
     }
 
-    // ---- 分支 B：同步到 GitHub 私有仓库 ----
+    // ---- 分支 B：同步到 GitHub secret gist（D74） ----
     // 已初始化机器到此为止（2026-10-31 审查修复 S1）：接入/建基线分支
     // 会以远端内容（或空 vault）覆盖本地 vault——本地未推送的记录会
     // 静默丢失。换绑走 remote set（不动数据），对账走 sync
     if reinit {
         return Err(Error::Usage(
             "already initialized on this machine.\n  \
-             Re-bind / switch repo: makara remote set <owner/repo>\n  \
-             Unbind (standalone):   makara remote unset\n  \
+             Re-bind / switch:    makara remote set <gist-url>\n  \
+             Unbind (standalone): makara remote unset\n  \
              Reconcile with remote: makara sync"
                 .into(),
         ));
     }
 
-    // ① 授权：凭据库有效令牌复用；没有/失效 → 浏览器 Device Flow
-    let token = ensure_github_token(&c.dirs)?;
-
-    // ② 解析 owner/name：owner 恒等于授权账号（归属校验 fail fast——
-    // 否则错配 owner 会产出"误建仓 + 绑定错位"的混乱状态）
-    let login = myapikey_core::github::api_login(&token)?;
-    let (owner, name) = match repo {
-        Some(arg) => match myapikey_core::remote::parse_github_repo(arg) {
-            Ok(id) => {
-                let (o, n) = id
-                    .split_once('/')
-                    .expect("parse_github_repo guarantees one slash");
-                (o.to_string(), n.to_string())
-            }
-            // 裸名字 → 归属当前授权账号
-            _ => (login.clone(), arg.to_string()),
-        },
-        None => (login.clone(), c.config.default_repo_name.clone()),
-    };
-    if owner != login {
-        return Err(Error::Usage(format!(
-            "repo owner `{owner}` does not match your GitHub account (`{login}`).\n  \
-             makara syncs to a private repo under your own account.\n  \
-             Tip: `makara init {name}` places it under your account automatically."
-        )));
-    }
-
-    // ③ 建仓/复用：不存在则自动创建私有仓库
-    let _url = myapikey_core::github::api_ensure_repo(&token, &owner, &name)?;
-    let repo_id = format!("{owner}/{name}");
+    // ① 绑定：用户提供 Token + Gist ID（D75），两项都校验通过才继续
+    let (token, gist_id) = resolve_binding(&c.dirs, gist, token_stdin)?;
     prompt::ok(&format!(
-        "Sync repository ready (private): https://github.com/{repo_id}"
+        "Sync gist ready: https://gist.github.com/{gist_id}"
     ));
 
-    // ④ 数据对账：远端有数据 → 接入；空 → 设置新密码并上传基线
-    let gh = sync::open_remote(&repo_id, &token)?;
+    // ③ 数据对账：远端有数据 → 接入；空 → 设置新密码并上传基线
+    let gh = sync::open_remote(&gist_id, &token)?;
     let gh_dyn: &dyn myapikey_core::remote::SyncStore = &gh;
     let head = gh_dyn.fetch_head()?;
 
@@ -299,8 +247,10 @@ pub fn init(repo: Option<&str>) -> Result<()> {
         record_count = remote_data.alive_records().count();
         sync::atomic_write_vault(&c.dirs, &h.bytes)?;
 
+        // 令牌与绑定同批落盘：校验阶段不写存储，绑定成立才存
+        myapikey_core::github::keychain_set_token(&c.dirs, &token)?;
         let mut cfg = c.config.clone();
-        cfg.remote_repo = Some(repo_id.clone());
+        cfg.remote_repo = Some(gist_id.clone());
         cfg.save(&c.dirs)?;
         c.config = cfg;
         // 接入 = 本地与远端一致：统一走 mark_synced 记账（含
@@ -321,7 +271,7 @@ pub fn init(repo: Option<&str>) -> Result<()> {
         println!("  Vault: {}", c.dirs.vault_path.display());
         Ok(())
     } else {
-        // 远端空仓库：设置新的解锁密码 → 建 vault 上传基线
+        // 远端空 gist：设置新的解锁密码 → 建 vault 上传基线
         let passphrase = match std::env::var(prompt::PASSPHRASE_ENV) {
             Ok(p) if !p.is_empty() => {
                 println!("Using the passphrase from {}.", prompt::PASSPHRASE_ENV);
@@ -333,15 +283,17 @@ pub fn init(repo: Option<&str>) -> Result<()> {
         let bytes = vault::encrypt(&VaultData::empty(), &passphrase)?;
         sync::atomic_write_vault(&c.dirs, &bytes)?;
         let _new_sha = push_initialized(gh_dyn, &c.dirs, &mut c.config, &bytes, None, 0)?;
+        // 令牌与绑定同批落盘：校验阶段不写存储，绑定成立才存
+        myapikey_core::github::keychain_set_token(&c.dirs, &token)?;
         let mut cfg = c.config.clone();
-        cfg.remote_repo = Some(repo_id.clone());
+        cfg.remote_repo = Some(gist_id.clone());
         cfg.save(&c.dirs)?;
         c.config = cfg;
 
         // 记住副本按统一锁定时长写入(0 = 永不过期;D32)
         let _ = keychain::set_ttl(&c.dirs, &passphrase, c.config.auto_lock_minutes);
         prompt::ok("Initialized with an empty vault.");
-        println!("  Baseline uploaded to: https://github.com/{repo_id}");
+        println!("  Baseline uploaded to: https://gist.github.com/{gist_id}");
         println!("  Vault: {}", c.dirs.vault_path.display());
         Ok(())
     }
@@ -1373,8 +1325,8 @@ pub fn sync() -> Result<()> {
 
     // 网络等待指示器（2026-10-27 用户反馈）：下载/上传可能数秒乃至更久，
     // 转轮让等待可感知。连接类失败已由请求通道自动重试（3 次退避）。
-    // 认证失败（token 过期/被回收）→ 用刷新令牌静默续期后重试一次；
-    // 刷新失败维持原错误（错误文本指向重新授权）
+    // 令牌被 GitHub 拒绝（撤销/过期）没有自动出路：如实报错并指向
+    // 重新绑定（D75 起无自动续期）
     let run = |c: &mut Ctx| -> Result<SyncOutcome> {
         let spin = prompt::wait_spinner("Syncing with remote…");
         let remote = remote_of(c)?;
@@ -1397,31 +1349,17 @@ pub fn sync() -> Result<()> {
         drop(spin);
         out
     };
-    let out = match run(&mut c) {
-        Err(e) if sync::is_auth_error(&e.to_string()) => {
-            match myapikey_core::github::refresh_access_token(
-                &c.dirs,
-                &myapikey_core::github::effective_client_id()?,
-            ) {
-                Ok(_) => {
-                    myapikey_core::log::info("cli", "token refreshed; retrying sync");
-                    println!("⟳ Reconnected to GitHub; retrying sync…");
-                    run(&mut c)?
-                }
-                Err(re) => {
-                    myapikey_core::log::error("cli", &format!("token refresh failed: {re}"));
-                    Err(myapikey_core::Error::Usage(format!(
-                        "{e} — re-bind with: makara remote set <owner/repo>"
-                    )))?
-                }
-            }
+    let out = run(&mut c).map_err(|e| {
+        if sync::is_auth_error(&e.to_string()) {
+            Error::Usage(format!("{e} — re-bind with: makara remote set <gist-url>"))
+        } else {
+            e
         }
-        other => other?,
-    };
+    })?;
 
     match (&out.remote, out.pulled, out.pushed) {
         (None, _, _) => println!(
-            "Standalone mode, no remote. Nothing to sync.\n  Bind one with: makara remote set <owner/repo>"
+            "Standalone mode, no remote. Nothing to sync.\n  Bind one with: makara remote set <gist-url>"
         ),
         (_, true, true) => prompt::ok(&format!(
             "Synced: pulled remote changes{} and pushed",
@@ -1462,7 +1400,7 @@ pub fn sync() -> Result<()> {
     Ok(())
 }
 
-/// `status`：仓库与同步状态总览。
+/// `status`：同步状态总览。
 pub fn status() -> Result<()> {
     let mut c = ctx()?;
     if !c.dirs.is_initialized() {
@@ -1515,59 +1453,189 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-/// `remote set/show/unset`。
+/// `remote set/show/unset/proxy/migrate`。
 pub fn remote(action: RemoteAction) -> Result<()> {
     let mut c = ctx()?;
-    require_init(&c)?;
     match action {
-        RemoteAction::Set { url } => {
-            // 统一存 GitHub 形态（owner/name），完整 URL 先归一化
-            let repo = myapikey_core::remote::parse_github_repo(&url)?;
+        // Proxy 与 Migrate 不要求已初始化（D71：GitHub 直连不通时代理先于
+        // init 配好；D74：迁移入口要能照顾「未初始化但持有旧绑定」的罕见
+        // 状态——ctx 已读 config，migrate 自身再判绑定）；其余子命令维持
+        // 初始化前置
+        RemoteAction::Proxy {
+            url,
+            unset,
+            user,
+            password_stdin,
+        } => remote_proxy(&c, url.as_deref(), unset, user.as_deref(), password_stdin),
+        RemoteAction::Set { url, token_stdin } => {
+            require_init(&c)?;
+            // Token 与 Gist ID 都校验通过才落盘：坏令牌/不存在的 gist 不留
+            // 半保存态（旧绑定原样保留）
+            let (token, gist_id) = resolve_binding(&c.dirs, Some(&url), token_stdin)?;
+            myapikey_core::github::keychain_set_token(&c.dirs, &token)?;
             let mut cfg = c.config.clone();
-            cfg.remote_repo = Some(repo.clone());
+            cfg.remote_repo = Some(gist_id.clone());
             cfg.save(&c.dirs)?;
             c.config = cfg;
-            myapikey_core::log::info("cli", &format!("remote set: {repo}"));
-            prompt::ok(&format!("Remote set: {repo}"));
-            // 绑定后确保授权就绪（无有效令牌 → 现场走浏览器授权）：
-            // 用户只感知仓库地址，令牌由 makara 自动打理——set 完 sync 必定可用
-            match ensure_github_token(&c.dirs) {
-                Ok(_) => println!("  GitHub ready. Sync now with: makara sync"),
-                Err(e) => prompt::warn(&format!(
-                    "{e}\n  Sync will fail until the binding is complete."
-                )),
-            }
+            myapikey_core::log::info("cli", &format!("remote set: gist {gist_id}"));
+            prompt::ok(&format!("Remote set: https://gist.github.com/{gist_id}"));
+            println!("  GitHub ready. Sync now with: makara sync");
+            Ok(())
         }
         RemoteAction::Show => {
+            require_init(&c)?;
             // 绑定失效折叠为未绑定:凭据条目不在即显示 no remote bound
             // (2026-11-10 用户拍板:用户只感知绑定,不感知失效)
             let bound = c
                 .config
                 .remote_repo
                 .take_if(|_| myapikey_core::github::keychain_token(&c.dirs).is_ok());
-            match bound {
-                Some(repo) => println!("https://github.com/{repo}"),
-                None => println!("no remote bound"),
+            let Some(url) = bound else {
+                println!("no remote bound");
+                return Ok(());
+            };
+            match myapikey_core::remote::parse_binding(&url) {
+                Ok(id) => println!("https://gist.github.com/{id}"),
+                // 非法/遗留串按原样展示（sync 会给出重新绑定的明确出路）
+                Err(_) => println!("{url}"),
             }
+            Ok(())
         }
         // 撤销 set：解绑远端并清除本机的 GitHub 授权（回到单机）。
         // 解绑统一走 core 的 unbind_remote（remote_repo + 记账三件套
         // 一次写清，与 mark_synced 对称）。vault 原样不动——数据与
-        // 远端仓库都不受影响
+        // 远端 gist 都不受影响
         RemoteAction::Unset => {
+            require_init(&c)?;
             myapikey_core::log::info("cli", "remote unset (unbind + forget authorization)");
             let mut cfg = c.config.clone();
             myapikey_core::sync::unbind_remote(&c.dirs, &mut cfg);
-            let token_cleared = myapikey_core::github::keychain_delete_token(&c.dirs)?;
+            myapikey_core::github::keychain_delete_token(&c.dirs)?;
             prompt::ok("Unbound.");
-            if token_cleared {
-                println!(
-                    "  The remote repository on GitHub is untouched.\n  Re-bind anytime with: makara remote set <owner/repo>"
-                );
+            println!(
+                "  The remote gist on GitHub is untouched.\n  Re-bind anytime with: makara remote set <gist-url>"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// `remote proxy`（D71/D73）：查看（凭据打码）/ 设置（格式校验通过才落盘 +
+/// 保存后即测连通）/ 清除；`user`/`password_stdin` 是认证参数（密码来源在
+/// 函数内解析，见 set 分支）。
+///
+/// 不要求已初始化——「GitHub 直连不通」场景下代理要先于 init 配好。
+/// 显示与信息里的代理 URL 一律经 [`myapikey_core::net::mask_credentials`]
+/// 打码（代理 URL 可能内嵌凭据，不当明文回显）。
+fn remote_proxy(
+    c: &Ctx,
+    url: Option<&str>,
+    unset: bool,
+    user: Option<&str>,
+    password_stdin: bool,
+) -> Result<()> {
+    let mut cfg = c.config.clone();
+    // 归一化判断：trim 后非空才算「已设置」（与 net::configure 的空串语义一致）
+    let configured = || {
+        cfg.proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match (url, unset) {
+        // 无参：查看当前状态
+        (None, false) => match configured() {
+            Some(p) => println!("{}", myapikey_core::net::mask_credentials(p)),
+            None => println!("no proxy set"),
+        },
+        // --unset：清除（幂等：本就未设也如实说，不报错误）
+        (_, true) => {
+            if configured().is_none() {
+                println!("no proxy set");
+                return Ok(());
+            }
+            cfg.proxy_url = None;
+            cfg.save(&c.dirs)?;
+            // 进程内即时生效（同会话后续请求走默认路径）
+            myapikey_core::net::configure(None)?;
+            myapikey_core::log::info("cli", "proxy cleared");
+            prompt::ok("Proxy cleared.");
+            println!("  Env vars like HTTP(S)_PROXY are honored again when present.");
+        }
+        // 带 URL：校验通过才落盘（坏格式不留半保存态），保存后即测连通
+        (Some(u), false) => {
+            // 认证来源解析（D73）：--password-stdin 读 stdin 第一行（脚本）；
+            // TTY 且给了 --user 时隐藏输入提示（人）；非 TTY 缺来源整体拒绝
+            // 给出路（宁可失败不可半配置）。密码不进命令行参数、不进日志
+            let password = if password_stdin {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map_err(|e| {
+                    Error::Usage(format!("failed to read password from stdin: {e}"))
+                })?;
+                let pw = line.trim_end_matches(['\r', '\n']).to_string();
+                (!pw.is_empty()).then_some(pw)
+            } else if user.is_some() {
+                if prompt::is_interactive() {
+                    // Enter（空）= 无密码，仅用户名认证
+                    match dialoguer::Password::with_theme(prompt::theme())
+                        .with_prompt("Proxy password")
+                        .allow_empty_password(true)
+                        .interact()
+                    {
+                        Ok(p) => (!p.is_empty()).then_some(p),
+                        Err(_) => {
+                            return Err(Error::Usage(
+                                "password prompt failed; retry with --password-stdin".into(),
+                            ))
+                        }
+                    }
+                } else {
+                    return Err(Error::Usage(
+                        "--user needs a password source in non-interactive mode: pass --password-stdin, or omit --user if authentication is username-only".into(),
+                    ));
+                }
+            } else {
+                None
+            };
+            let normalized = set_proxy(c, u, user, password.as_deref())?;
+            let shown = myapikey_core::net::mask_credentials(&normalized);
+            prompt::ok(&format!("Proxy set: {shown}"));
+            // 实测最长 10s：静默等待形似挂死（D67 教训），先出进度行
+            println!("  Testing connectivity through the proxy...");
+            match myapikey_core::net::check_connectivity(Some(&normalized), std::time::Duration::from_secs(10)) {
+                Ok(ms) => prompt::ok(&format!("Proxy works (api.github.com, {ms} ms)")),
+                Err(e) => prompt::warn(&format!(
+                    "{e}\n  The proxy is saved but not reachable right now.\n  Fix it with: makara remote proxy <URL>, or clear it with: makara remote proxy --unset"
+                )),
             }
         }
     }
     Ok(())
+}
+
+/// 校验并保存代理设置（校验通过才落盘 + 进程内即时装载），返回归一化 URL。
+///
+/// 认证凭据（D73）经 [`myapikey_core::net::compose`] percent-encode 组合进
+/// 同一个 `proxy_url`（单字段存储，config 格式零变化）；凭据皆空时 URL 原样。
+///
+/// 独立成纯落盘函数：连通测试（有网络依赖）留在命令层，本函数可无网单测。
+///
+/// # Errors
+/// 格式非法（core validate/compose 透传，不落盘）或写盘失败。
+fn set_proxy(c: &Ctx, url: &str, user: Option<&str>, password: Option<&str>) -> Result<String> {
+    let normalized = myapikey_core::net::compose(url, user, password)?;
+    let mut cfg = c.config.clone();
+    cfg.proxy_url = Some(normalized.clone());
+    cfg.save(&c.dirs)?;
+    myapikey_core::net::configure(Some(&normalized))?;
+    myapikey_core::log::info(
+        "cli",
+        &format!(
+            "proxy set: {}",
+            myapikey_core::net::mask_credentials(&normalized)
+        ),
+    );
+    Ok(normalized)
 }
 
 // ---------------------------------------------------------------------------
@@ -1632,35 +1700,116 @@ fn push_initialized(
     myapikey_core::sync::push_and_mark(remote, dirs, cfg, bytes, expect, alive)
 }
 
-/// 确保存在可用的 GitHub 授权：凭据库里**确认仍有效**的令牌直接复用
-/// （失效条目会被顺手清除）；没有则走浏览器 Device Flow。
-fn ensure_github_token(dirs: &AppDirs) -> Result<String> {
-    use myapikey_core::github;
-    let client_id = github::effective_client_id()?;
+/// 打印绑定指引（D75）：准备 Token 与 Gist ID 两样东西，各附 GitHub 官方
+/// 文档与直达新建页。只在需要用户动手准备时输出。
+fn print_setup_guide() {
+    let links = myapikey_core::github::setup_links();
+    println!("Makara syncs through your own GitHub secret gist. Prepare two things:");
+    println!("  1. A token with the `gist` scope");
+    println!("     Guide:  {}", links.token_doc);
+    println!("     Create: {}", links.token_new);
+    println!("  2. A secret gist");
+    println!("     Guide:  {}", links.gist_doc);
+    println!("     Create: {}", links.gist_new);
+}
 
-    if let Some(t) = github::valid_keychain_token(dirs)? {
-        println!("Using the existing binding.");
-        Ok(t)
-    } else {
-        let dc = github::start_device_flow(&client_id)?;
-        println!("Finish binding in the browser (one-time):");
-        println!("  1. Open: {}", dc.verification_uri);
-        println!("  2. Enter this code: {}", dc.user_code);
-        if github::open_browser(&dc.verification_uri).is_err() {
-            println!("  Could not open a browser automatically. Copy the link above.");
+/// 交互询问同步 gist 地址（`init` 的同步分支）：格式不对原地说明并
+/// 重问；非交互态直接报错给出路。
+///
+/// # Errors
+/// - 非交互态缺地址；
+/// - 用户放弃（EOF）——不能当成空串无限重问。
+fn ask_gist() -> Result<String> {
+    if !prompt::is_interactive() {
+        return Err(Error::Usage(
+            "the gist is missing.\n  Pass its URL: makara init <gist-url>".into(),
+        ));
+    }
+    loop {
+        let Some(input) = prompt::prompt_line_opt("Gist URL or id") else {
+            return Err(Error::Usage("binding cancelled: no gist given.".into()));
+        };
+        match myapikey_core::remote::parse_binding(&input) {
+            Ok(id) => return Ok(id),
+            Err(e) => println!("{e}"),
         }
-        println!("Waiting for you to finish in the browser… this continues automatically.");
-        let t = github::poll_device_token(dirs, &dc, &client_id)?;
-        // scope 可见化（2026-10-30 排查教训：零权限令牌是黑盒灾难）进
-        // 日志而非终端——排查依据保留，用户不感知令牌细节
-        myapikey_core::log::info(
-            "cli",
-            &format!("token scopes: {}", t.scope.as_deref().unwrap_or("(none!)")),
-        );
-        // refresh token 在 poll 内部已入 keychain（有才写）；这里只存 access
-        github::keychain_set_token(dirs, &t.access_token)?;
-        prompt::ok("Binding complete.\n  Unbind anytime: makara remote unset.");
-        Ok(t.access_token)
+    }
+}
+
+/// 非 TTY 下缺令牌时的报错：出路 = 用 `--token-stdin` 传入，并附令牌的
+/// 官方指引链接。
+fn missing_token_error() -> Error {
+    let links = myapikey_core::github::setup_links();
+    Error::Usage(format!(
+        "the GitHub token is missing.\n  \
+         Pass it with --token-stdin, or save one with `makara remote set`\n  \
+         Token guide:  {}\n  \
+         Create:       {}",
+        links.token_doc, links.token_new
+    ))
+}
+
+/// 解析一对绑定并返回 `(token, gist id)`（D75）。
+///
+/// - **Gist**：`target` 给出则直接解析；否则交互询问（非 TTY 报错）。
+/// - **Token** 来源优先级：`token_stdin`（脚本）> 凭据库已存且能访问该
+///   gist 的令牌 > 交互隐藏输入（校验失败时把原因告诉用户并原地重问）。
+///
+/// 只解析与校验，**不写任何存储**——落盘由调用方在绑定成立时完成，
+/// 校验中途放弃不会留下半保存态。令牌不进命令行参数、不进日志。
+///
+/// # Errors
+/// - 地址不是 gist 形态；
+/// - 非交互态缺少 gist 或令牌（文案给出路）；
+/// - 令牌无效 / 无 gist 权限 / gist 不存在 / 网络失败。
+fn resolve_binding(
+    dirs: &AppDirs,
+    target: Option<&str>,
+    token_stdin: bool,
+) -> Result<(String, String)> {
+    use myapikey_core::github;
+    let gist_id = match target {
+        Some(arg) => myapikey_core::remote::parse_binding(arg)?,
+        None => ask_gist()?,
+    };
+
+    if token_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| Error::Usage(format!("failed to read the token from stdin: {e}")))?;
+        let token = line.trim();
+        if token.is_empty() {
+            return Err(Error::Usage("stdin held no token.".into()));
+        }
+        github::check_gist_access(token, &gist_id)?;
+        return Ok((token.to_string(), gist_id));
+    }
+
+    // 已存令牌且能访问该 gist：直接复用，用户零输入。已存令牌被拒
+    // （撤销/换了账号）则落到下面的重新输入——与「从未存过」同出路
+    if let Some(stored) = github::keychain_token(dirs)? {
+        if github::check_gist_access(&stored, &gist_id).is_ok() {
+            if prompt::is_interactive() {
+                println!("Using the stored token.");
+            }
+            return Ok((stored, gist_id));
+        }
+    }
+    if !prompt::is_interactive() {
+        return Err(missing_token_error());
+    }
+    print_setup_guide();
+    loop {
+        let token = prompt::prompt_hidden_optional("GitHub token (gist scope)");
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(Error::Usage("binding cancelled: no token given.".into()));
+        }
+        match github::check_gist_access(token, &gist_id) {
+            Ok(()) => return Ok((token.to_string(), gist_id)),
+            Err(e) => println!("{e}"),
+        }
     }
 }
 
@@ -2270,5 +2419,113 @@ mod tests {
         assert!(parse_model_map("opus=").is_err());
         assert!(parse_model_map("opus").is_err());
         assert!(parse_model_map("mini=glm-5.2").is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // remote proxy（D71）：落盘语义回归（连通测试有网络依赖，留在命令层外测）
+    // -------------------------------------------------------------------------
+
+    use super::{remote_proxy, set_proxy, Ctx};
+    use myapikey_core::config::AppConfig;
+    use myapikey_core::paths::AppDirs;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// net 代理装载是进程级全局（net::configure）：涉装载的用例串行持锁，
+    /// 防并行用例互相踩踏（core 测试内的 STATE_LOCK 管不到这个二进制）。
+    static NET_LOCK: Mutex<()> = Mutex::new(());
+
+    fn net_lock() -> MutexGuard<'static, ()> {
+        NET_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 临时目录 Ctx（MYAPIKEY_HOME 语义同构，绝不碰真实数据目录）。
+    fn test_ctx(tag: &str) -> Ctx {
+        let tmp = std::env::temp_dir().join(format!("mak-proxy-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("临时目录创建");
+        let dirs = AppDirs {
+            config_dir: tmp.clone(),
+            repo_dir: tmp.join("repo"),
+            vault_path: tmp.join("repo/vault.mkv"),
+            config_path: tmp.join("config.toml"),
+            check_cache_path: tmp.join("check_cache.json"),
+            lock_path: tmp.join("vault.lock"),
+            from_env: false,
+        };
+        let config = AppConfig::default();
+        Ctx { dirs, config }
+    }
+
+    /// 设置：合法 URL 落盘 + 进程内即时装载（read 回文件可见）。
+    #[test]
+    fn set_proxy_persists_and_loads() {
+        let _g = net_lock();
+        let c = test_ctx("set");
+        let normalized = set_proxy(&c, " http://127.0.0.1:7897 ", None, None).expect("设置成功");
+        assert_eq!(normalized, "http://127.0.0.1:7897");
+        // 落盘可见
+        let back = AppConfig::load(&c.dirs).expect("回读配置");
+        assert_eq!(back.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
+        // 进程内装载可见（阻塞工厂据此走代理）
+        assert_eq!(
+            myapikey_core::net::current().as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        myapikey_core::net::configure(None).expect("复位进程状态");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+    }
+
+    /// 设置：非法 URL 整体拒绝，配置文件不被写入（坏格式不留半保存态）。
+    #[test]
+    fn set_proxy_rejects_bad_url_without_persisting() {
+        let _g = net_lock();
+        let c = test_ctx("bad");
+        assert!(set_proxy(&c, "ftp://127.0.0.1:21", None, None).is_err());
+        assert!(!c.dirs.config_path.exists(), "校验失败不得落盘");
+        myapikey_core::net::configure(None).expect("复位进程状态");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+    }
+
+    /// 设置：认证凭据组合 percent-encode 进单一 proxy_url（D73），落盘形态
+    /// 可被 net::split 还原（回填语义）。
+    #[test]
+    fn set_proxy_composes_credentials() {
+        let _g = net_lock();
+        let c = test_ctx("auth");
+        let stored =
+            set_proxy(&c, "http://10.0.0.1:8080", Some("user"), Some("p#/@ ss")).expect("设置成功");
+        assert_eq!(
+            myapikey_core::net::split(&stored)
+                .unwrap()
+                .password
+                .as_deref(),
+            Some("p#/@ ss"),
+            "特殊字符密码必须完整 roundtrip"
+        );
+        let back = AppConfig::load(&c.dirs).expect("回读配置");
+        assert_eq!(back.proxy_url.as_deref(), Some(stored.as_str()));
+        myapikey_core::net::configure(None).expect("复位进程状态");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+    }
+
+    /// 清除：--unset 写回 None 且进程装载复位；未设时幂等不报错。
+    #[test]
+    fn unset_proxy_clears_config_and_is_idempotent() {
+        let _g = net_lock();
+        let c = test_ctx("unset");
+        // 未设时：无动作不落盘
+        remote_proxy(&c, None, true, None, false).expect("幂等清除");
+        assert!(!c.dirs.config_path.exists(), "未设时不得落盘");
+        // 已设 → 清除（CLI 每条命令一个进程：模拟下一次进程，从盘上重读配置）
+        set_proxy(&c, "socks5://127.0.0.1:1080", None, None).expect("先设置");
+        let dirs = c.dirs;
+        let config = AppConfig::load(&dirs).expect("回读配置");
+        let c = Ctx { dirs, config };
+        remote_proxy(&c, None, true, None, false).expect("清除成功");
+        let back = AppConfig::load(&c.dirs).expect("回读配置");
+        assert_eq!(back.proxy_url, None, "清除后配置为 None");
+        assert_eq!(myapikey_core::net::current(), None, "进程装载同步复位");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
     }
 }

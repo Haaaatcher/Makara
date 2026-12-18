@@ -238,13 +238,6 @@ pub async fn diagnose_github(state: State<'_, SharedState>) -> Result<crate::GhD
         .map_err(|e| err_str(&e))
 }
 
-/// 安装页 URL（纯内存，同步即可）。前端合成诊断的占位不带 URL 时，
-/// 点击安装按钮经此懒取——slug 单一来源在 core（2026-11-05 审查可选 C）。
-#[tauri::command]
-pub fn github_install_url() -> String {
-    myapikey_core::github::app_install_url()
-}
-
 /// 状态页数据（git 子进程查询，放线程池）。
 #[tauri::command]
 pub async fn status(state: State<'_, SharedState>) -> Result<crate::StatusView, String> {
@@ -305,25 +298,27 @@ pub async fn set_settings(
         .map_err(|e| err_str(&e))
 }
 
-/// 初始化第一步（可能触发设备授权网络请求 / 远端探测，放线程池）。
-/// D25 交互对齐：不再收主密码——密码表单在探测完成后按远端状态显示。
+/// 初始化第一步（绑定校验 + 远端探测走网络，放线程池）。
+/// 不收主密码——密码表单在探测完成后按远端状态显示。
+/// D75：`remote` = gist 地址（`None` = 单机）；`token` = 用户粘贴的
+/// GitHub token（空则回退用已存令牌）。
 #[tauri::command]
 pub async fn init_start(
     remote: Option<String>,
-    github_repo: Option<String>,
+    token: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<crate::InitStage, String> {
     let shared = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        crate::init_start(&shared, remote.as_deref(), github_repo.as_deref())
+        crate::init_start(&shared, remote.as_deref(), token.as_deref())
     })
     .await
     .map_err(|e| join_err(&e))?
     .map_err(|e| err_str(&e))
 }
 
-/// 忘记 GitHub 授权：清除本机凭据库里的 access/refresh 令牌。
-/// 远端仓库与 vault 不受影响；重新授权走 init 或 remote set 流程。
+/// 忘记 GitHub 授权：清除本机同步令牌并解绑。
+/// 远端 gist 与 vault 不受影响；重新绑定走设置页。
 ///
 /// # Errors
 /// 凭据库操作失败。
@@ -334,18 +329,6 @@ pub async fn forget_github_token(state: State<'_, SharedState>) -> Result<bool, 
         .await
         .map_err(|e| join_err(&e))?
         .map_err(|e| err_str(&e))
-}
-
-/// 设备授权完成后收尾（阻塞轮询 + 网络 + git，放线程池）。
-#[tauri::command]
-pub async fn init_device_authorized(
-    state: tauri::State<'_, crate::SharedState>,
-) -> Result<crate::InitStage, String> {
-    let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || crate::init_device_authorized(&shared))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
 }
 
 /// 用系统默认浏览器打开链接（WebView 内导航会离开应用，外链一律
@@ -410,16 +393,18 @@ pub async fn fetch_models(
     .map_err(|e| e.to_string())
 }
 
-/// 重新授权 GitHub（token 失效自愈入口，设置页）。
+/// 设置页绑定/重新绑定（校验走网络 + 对账，放线程池）。
 #[tauri::command]
-pub async fn github_reauthorize(
-    state: tauri::State<'_, crate::SharedState>,
+pub async fn bind_github(
+    token: String,
+    gist: String,
+    state: State<'_, SharedState>,
 ) -> Result<crate::InitStage, String> {
-    let sh = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || crate::github_reauthorize(&sh))
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || crate::bind_github(&shared, &token, &gist))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| join_err(&e))?
+        .map_err(|e| err_str(&e))
 }
 
 /// 当前应用版本号（设置页常态显示，不联网）。
@@ -442,6 +427,35 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<crate::update::Update
 #[tauri::command]
 pub async fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     crate::update::apply(&app).await
+}
+
+/// 网络代理连通测试（D71/D73，网络操作放线程池）：候选值**现测不落盘**
+/// （先测后存的设计，表单未保存的值也能测）；URL 空串/None = 按默认路径
+/// （环境变量/直连）测。凭据非空时经 net::compose 组合 percent-encode
+/// （与 set_settings 同一编码单源）。成功返回耗时毫秒，失败返回现象。
+#[tauri::command]
+pub async fn proxy_test(
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<u128, String> {
+    // 空白按「未配置」语义处理（与 net::validate 的空串约定一致）
+    let url = url.filter(|s| !s.trim().is_empty());
+    let user = username.filter(|s| !s.trim().is_empty());
+    let pass = password.filter(|s| !s.is_empty());
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidate = match (&url, user.as_deref(), pass.as_deref()) {
+            (Some(u), user, pass) => Some(myapikey_core::net::compose(u, user, pass)?),
+            _ => None,
+        };
+        myapikey_core::net::check_connectivity(
+            candidate.as_deref(),
+            std::time::Duration::from_secs(10),
+        )
+    })
+    .await
+    .map_err(|e| join_err(&e))?
+    .map_err(|e| err_str(&e))
 }
 
 // ===== 生态供给（D59/D65）：薄封装，业务在 lib.rs supply_* =====

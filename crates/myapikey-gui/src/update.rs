@@ -15,6 +15,44 @@
 use serde::Serialize;
 use tauri::AppHandle;
 use tauri_plugin_updater::UpdaterExt;
+use url::Url;
+
+/// 现读 config 的代理设置并转为 updater 插件需要的 `Url`（D71）。
+///
+/// 独立读盘（AppDirs + AppConfig::load）而非经 Shared：与「config 不缓存、
+/// 手改即时生效」的既有哲学一致，也让纯函数可测。`None` = 未配置；配置
+/// 存在但非法时记日志降级直连——更新检查不应因坏配置而中断（CLI 启动
+/// 装载路径同语义）。
+fn updater_proxy() -> Option<Url> {
+    let dirs = myapikey_core::paths::AppDirs::load().ok()?;
+    let cfg = myapikey_core::config::AppConfig::load(&dirs).ok()?;
+    let proxy = cfg.proxy_url.as_deref()?.trim();
+    if proxy.is_empty() {
+        return None;
+    }
+    // 校验（scheme 白名单）不通过 → 降级直连；合法串必可 parse（同源校验）
+    if myapikey_core::net::validate(proxy).is_err() {
+        myapikey_core::log::error(
+            "updater",
+            &format!(
+                "proxy config ignored (invalid URL): {}",
+                myapikey_core::net::mask_credentials(proxy)
+            ),
+        );
+        return None;
+    }
+    Url::parse(proxy).ok()
+}
+
+/// 给 updater 构建器附加代理（未配置则原样返回，插件默认行为不变）。
+fn apply_proxy(
+    builder: tauri_plugin_updater::UpdaterBuilder,
+) -> tauri_plugin_updater::UpdaterBuilder {
+    match updater_proxy() {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    }
+}
 
 /// 检查结果视图（前端据此渲染 + 决定是否给出升级按钮）。
 #[derive(Debug, Serialize)]
@@ -54,7 +92,9 @@ fn major_of(v: &str) -> u64 {
 /// # Errors
 /// 网络 / endpoint 解析 / 验签配置错误（String 化，直接透传给前端展示）。
 pub async fn check(app: &AppHandle) -> Result<UpdateView, String> {
-    let updater = app.updater_builder().build().map_err(|e| e.to_string())?;
+    let updater = apply_proxy(app.updater_builder())
+        .build()
+        .map_err(|e| e.to_string())?;
     match updater.check().await.map_err(|e| e.to_string())? {
         Some(u) => Ok(UpdateView {
             current_version: u.current_version.clone(),
@@ -82,7 +122,9 @@ pub async fn check(app: &AppHandle) -> Result<UpdateView, String> {
 /// # Errors
 /// 下载 / 验签失败 / 安装器启动失败（String 化，直接透传给前端展示）。
 pub async fn apply(app: &AppHandle) -> Result<(), String> {
-    let updater = app.updater_builder().build().map_err(|e| e.to_string())?;
+    let updater = apply_proxy(app.updater_builder())
+        .build()
+        .map_err(|e| e.to_string())?;
     let update = updater
         .check()
         .await

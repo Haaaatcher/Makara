@@ -11,15 +11,15 @@ cargo clippy -- -D warnings    # lint，要求零警告
 cargo fmt                      # 格式化（提交前运行）
 ```
 
-环境：开发机 macOS（Apple Silicon，`aarch64-apple-darwin`），仓库驻内置盘 APFS（2026-11-12 自 NTFS 外置盘迁入——NTFS 经第三方驱动挂载对 cargo 重活确定性故障：无硬链接、产物写入 ENOENT，**仓库勿放回外置盘**；不得已时设 `CARGO_TARGET_DIR` 指向内置盘）。crates.io 依赖走本地代理 `localhost:7897`（旧 Windows 环境的 rsproxy 镜像不适用，勿搬）。Windows 真机验证与签名构建走 `ssh makara-win`（密钥免密已配；靶机默认 shell 为 PowerShell 5.1，命令用 `;` 不用 `&&`）；发布构建由 CI 完成，本地 Windows 步骤保留于下方开发循环。
+环境：开发机 Windows（`x86_64-pc-windows-msvc`，2026-12-10 自 macOS 迁入）。crates.io 依赖走 rsproxy 镜像（`~/.cargo/config.toml`；旧 macOS 环境的 `localhost:7897` 代理不适用，勿搬）。macOS 真机验证与签名构建走 `ssh makara-mac`（Apple Silicon；靶机经 ZeroTier 连接 `10.2.58.173`，ssh config 别名 `makara-mac`，远端为 POSIX shell，命令用 `&&`）；别名首选后量子混合钥匙 `mldsa44-ed25519`，只有 OpenSSH 10.x 客户端认该类型——Git Bash 自带的 `ssh` 是 9.9 会退回 Ed25519，要用后量子钥匙就以 `"/c/Program Files/OpenSSH/ssh.exe" -o PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com makara-mac` 调用（`scripts/sync-macos.sh` 已固定；该选项不能写进 `~/.ssh/config`，否则 9.x 客户端报错退出）；发布构建由 CI 完成，本地 Windows 步骤保留于下方开发循环。
 
 ## 项目速览
 
-跨平台的 AI API 凭证（`base_url` + `api_key`）记录与同步工具，加密后经用户自己的 GitHub 私有仓库同步多设备（Contents API 直连，**零 git 依赖**，D25）。
+跨平台的 AI API 凭证（`base_url` + `api_key`）记录与同步工具，加密后经用户自己的 GitHub secret gist 同步多设备（Gist API 直连，**零 git 依赖**，D74）。
 
 - 技术栈：Rust stable、clap（CLI）、dialoguer（CLI 交互组件：菜单/确认/隐藏输入）、Tauri 2（仅 GUI crate）
-- 结构：`crates/myapikey-core`（纯逻辑库，无 UI 依赖）· `myapikey-cli`（终端前端）· `myapikey-gui`（Tauri，仅发布 Windows）
-- 平台策略：GUI 已发布 Windows；下一阶段适配 macOS GUI（仅 Apple Silicon / M 系列，D26）；Linux 仅 CLI
+- 结构：`crates/myapikey-core`（纯逻辑库，无 UI 依赖）· `myapikey-cli`（终端前端）· `myapikey-gui`（Tauri，发布 Windows 与 macOS Apple Silicon）
+- 平台策略：GUI 已发布 Windows 与 macOS（仅 Apple Silicon / M 系列，D26，M5 完成）；Linux 仅 CLI
 
 ## 代码风格
 
@@ -73,21 +73,21 @@ cargo fmt                      # 格式化（提交前运行）
 3. **本地验证**：
    - `cargo test`（受影响 crate）+ `cargo clippy --workspace -- -D warnings` 零警告 + `cargo fmt`
    - 前端改动先在浏览器 mock 验证（vite dev `localhost:5300`——5173/5188 在 Windows 落保留端口段不可用，macOS 无此限制，沿用 5300 保持两端一致 + 浏览器自动化），通过后再 `npm run build`
-   - **Windows 靶机验证（2026-11-13 起，双端同步工作流）**：改动涉及 cfg 分叉、Windows 专属路径或发版前，跑 `scripts/sync-windows.sh` 同步源码到靶机（一条命令；保留靶机 `target/` 编译缓存，增量编译），再统一执行：
-     `ssh makara-win "cd C:\Users\luohang\Projects\MyApiKey; cargo test --workspace -- --skip lock_clears_remembered --skip set_settings_rewrites; cargo clippy --workspace -- -D warnings"`
-     ——凭据库 2 测试（lock_clears / set_settings_rewrites）依赖交互式登录会话，SSH 非交互会话必失败（`ERROR_NO_SUCH_LOGON_SESSION`），属环境限制非缺陷，桌面会话或 CI 可跑；Mac/Windows 的 clippy lint 集有版本差（靶机 1.99.0 更严），**cfg 分叉改动双端都要跑**；删除/重命名源文件需手动清靶机残留；改 `ui/package.json` / `package-lock.json` 后靶机重跑 `npm ci`；Windows 签名构建用靶机 `C:\Users\luohang\build-signed.ps1`（签名口令经 stdin 管道传入，README 口令行解析在 PowerShell GBK 环境不可靠）
+   - **macOS 靶机验证（双端同步工作流）**：改动涉及 cfg 分叉、macOS 专属路径或发版前，跑 `scripts/sync-macos.sh` 同步源码到靶机（一条命令；保留靶机 `target/` 编译缓存与 `node_modules`，增量编译），再统一执行：
+     `ssh makara-mac "cd ~/Projects/MyApiKey && cargo test --workspace -- --skip migration_moves_entry --skip lock_clears_remembered_passphrase --skip set_settings_rewrites_remember_ttl_immediately && cargo clippy --workspace -- -D warnings"`
+     ——两端的 clippy lint 集有版本差，**cfg 分叉改动双端都要跑**；删除/重命名源文件由脚本的孤儿清理自动处理；改 `ui/package.json` / `package-lock.json` 后靶机重跑 `npm ci`；凭据库 3 测试（core 的 `migration_moves_entry`、GUI 的 `lock_clears_remembered_passphrase` 与 `set_settings_rewrites_remember_ttl_immediately`）读写登录钥匙串，SSH 非交互会话必失败（`User interaction is not allowed`，-25308），属环境限制非缺陷，桌面会话可跑（2026-12-10 实测）；本机交互会话三项全跑；靶机非交互会话的 PATH 不含 `/opt/homebrew/bin`，跑 npm/tauri 前先 `export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"`
 4. **交付（涉及 GUI）**：
    - 先 `taskkill //IM myapikey-gui.exe //F`——旧进程占用 exe，不杀会导致构建 os error 5
    - 在 `crates/myapikey-gui` 下执行 `node ui/node_modules/@tauri-apps/cli/tauri.js build`（crate 根有 `tauri.conf.json`，npm scripts 在 ui/ 下）
    - **交付我验证前，再杀一次旧进程**（同上命令）——应用单实例 + 托盘常驻：双击 exe / 点图标只是唤起旧进程窗口（加载的是旧前端），新版改动会「看起来没生效」；杀干净后我打开的才是新构建
    - 产物以链接交付给我：`target/release/myapikey-gui.exe`（免安装）与 `target/release/bundle/nsis/*-setup.exe`（安装包）；提醒我**托盘退出后重开**——点 × 只是隐藏到托盘，直接双击 exe 会由单实例唤起旧进程，跑的还是旧代码
-   - **CLI 改动的靶机同步安装**：CLI 或 core 有改动时，靶机的 `makara.exe` 同样要重装（`ssh makara-win "cd C:\Users\luohang\Projects\MyApiKey; cargo install --path crates\myapikey-cli --force"`）——与 GUI 重装同理，否则靶机 CLI 停在旧版，新行为（如登录态警示）无法回归（2026-11-19 实测教训：靶机 CLI 曾停在 v1.1.0 老项目路径的安装，D60–D70 全部改动缺失）
+   - **CLI 改动的靶机同步安装**：CLI 或 core 有改动时，靶机的 `makara` 同样要重装（`ssh makara-mac "cd ~/Projects/MyApiKey && cargo install --path crates/myapikey-cli --force"`）——与 GUI 重装同理，否则靶机 CLI 停在旧版，新行为（如登录态警示）无法回归（2026-11-19 实测教训：靶机 CLI 曾停在 v1.1.0 老项目路径的安装，D60–D70 全部改动缺失）
    - **macOS（M5 起）**：
-     - 在 `crates/myapikey-gui` 下执行 `ui/node_modules/.bin/tauri build`；本地无 `TAURI_SIGNING_PRIVATE_KEY` 时在 updater 签名步报错退出（dmg / .app / 机制件已产出，仅缺 .sig）——快速验证用 `--bundles dmg` 跳过 updater 链；正式签名构建见发布流程
-     - **签名密钥已就位本机 `~/.tauri/`**（2026-11-12 scp 自 Windows 靶机，三件套：`.pem` 私钥 + `.pub` + README）：构建前注入 `TAURI_SIGNING_PRIVATE_KEY=$HOME/.tauri/myapikey-updater.pem` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（口令在 README 的 `口令:` 行，提取后进环境变量、勿回显），本地即可出完整签名构建（2026-11-12 端到端验证：.sig 经 minisign-verify 权威验证通过）
+     - macOS GUI 构建在靶机执行（先跑 `scripts/sync-macos.sh` 同步源码）：在 `crates/myapikey-gui` 下执行 `ui/node_modules/.bin/tauri build`；靶机无 `TAURI_SIGNING_PRIVATE_KEY` 时在 updater 签名步报错退出（dmg / .app / 机制件已产出，仅缺 .sig）——快速验证用 `--bundles dmg` 跳过 updater 链；正式签名构建见发布流程
+     - **签名密钥在开发机 `%USERPROFILE%\.tauri\`**（三件套：`.pem` 私钥 + `.pub` + README；随仓库迁到 Windows，靶机侧是否就位待首次签名构建时确认）：构建前注入 `TAURI_SIGNING_PRIVATE_KEY=$HOME/.tauri/myapikey-updater.pem` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（口令在 README 的 `口令:` 行，提取后进环境变量、勿回显），本地即可出完整签名构建（2026-11-12 端到端验证：.sig 经 minisign-verify 权威验证通过）
      - dmg 打包的窗口装饰走 osascript 控制 Finder——首次构建会弹 macOS 自动化授权，点「好」放行（授权持久，仅首次）
      - 产物（仓库 `target/` 下）：`release/bundle/dmg/Makara_<版本>_aarch64.dmg`（人装）、`release/bundle/macos/Makara.app`（免安装）、`release/bundle/macos/Makara.app.tar.gz`（updater 机制件，签名后进 latest.json 的 `darwin-aarch64` 键）
-     - 交付提醒：无开发者签名/公证，首次打开**右键 → 打开**或 `xattr -d com.apple.quarantine <app>`；托盘常驻语义同 Windows，macOS 上 Cmd+Q / 菜单退出才结束进程
+     - 交付提醒：无开发者签名/公证，首次打开被 Gatekeeper 拦截——到「系统设置 → 隐私与安全性」点「仍要打开」（macOS 15 起右键打开已移除），或 `xattr -d com.apple.quarantine <app>`；托盘常驻语义同 Windows，macOS 上 Cmd+Q / 菜单退出才结束进程
 5. **交付（涉及 CLI）**：
    - `cargo build --release -p myapikey-cli` 后 `cargo install --path crates/myapikey-cli --force`，即时更新我的 `makara`
    - 交互类改动用管道喂输入冒烟（顺带覆盖非 TTY 降级路径）
@@ -98,11 +98,6 @@ cargo fmt                      # 格式化（提交前运行）
 
 发布属红线动作，除我明确批准外不得进行；且以里程碑功能完整为前提。
 
-0. **内嵌 secret 注入（2026-11-06 起）**：GitHub Secrets 配置
-   `MYAPIKEY_CLIENT_SECRET`（MakaraApp 的 client secret）；CI 自动写入
-   `client-secret.txt` 内嵌进 CLI/GUI。本地发布构建则把该文件放仓库根
-   （已 gitignore）。刷新端点实测必须携带 secret（文档的 device flow
-   豁免与行为不符），未注入 = 用户自动续期失败
 1. **版本号**：workspace `Cargo.toml` 与 `crates/myapikey-gui/tauri.conf.json` 的 `version` 同步 bump
 1.5. **生态兼容核对（D69 发版红线）**：以各已接入生态（Claude Code / Codex CLI 等）**最新版本**为准核对供给适配行为（键名、协议支持、配置面），核对结果记入 design.md「§10.1 生态适配登记」表（版本 + 日期），并在 Release notes 中说明支持的生态版本；上游有破坏性变更（如 Codex 0.170.0 移除 `wire_api = "chat"`）必须先修适配再发版
 2. **签名构建（GUI）**：注入 `TAURI_SIGNING_PRIVATE_KEY`（私钥路径）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（取值见 `%USERPROFILE%\.tauri\myapikey-updater-README.txt`）再构建，产出安装包 + `.sig` 签名

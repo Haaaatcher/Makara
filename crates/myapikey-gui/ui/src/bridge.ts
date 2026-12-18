@@ -75,17 +75,6 @@ export async function onLocked(cb: () => void): Promise<void> {
   }
 }
 
-/**
- * 监听启动期授权失效事件（2026-11-03）：后端启动线程主动续期失败
- * （刷新令牌同样失效等）时发出，前端据此显示「授权已失效」引导条。
- * 浏览器 mock 模式无真实令牌，不会触发。
- */
-export async function onAuthInvalid(cb: (reason: string) => void): Promise<void> {
-  if (tauri) {
-    await tauri.event.listen("auth-invalid", (e) => cb(String(e.payload ?? "")));
-  }
-}
-
 // 批量进度通道（2026-10-31 一键检测全部的过程反馈）：
 // Tauri 窗口内包装 __TAURI__.core.Channel，后端每完成一条即推送；
 // 浏览器 mock 下是空壳（handle 传普通对象，mock 不认识该参数——

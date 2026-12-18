@@ -9,8 +9,13 @@ use crate::paths::AppDirs;
 use serde::{Deserialize, Serialize};
 
 /// 应用配置。
+///
+/// 兼容性约定（D72）：**不使用 `deny_unknown_fields`**——双二进制（CLI/GUI）
+/// 版本可能错位（新版本写入新字段后，旧版解析即失败并触发 `.bad` 备份 +
+/// 默认值重置，绑定状态看似丢失），未知字段静默容忍的代价远小于那次破坏；
+/// 字段新增时旧文件缺字段由容器级 `default` 补齐。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AppConfig {
     /// 删除墓碑的保留天数。
     ///
@@ -52,30 +57,28 @@ pub struct AppConfig {
     /// 对比引入哈希依赖，且跨重启语义明确。
     pub push_pending: bool,
 
-    /// 绑定的 GitHub 远端仓库（`owner/name` 或完整 https URL，解析见
-    /// [`crate::remote::parse_github_repo`]）。
+    /// 绑定的同步 gist：值为 secret gist 的 id（D74）。输入接受 gist id
+    /// 或 `gist.github.com` URL，统一归一为 id（解析见
+    /// [`crate::remote::parse_binding`]）；字段名沿用 D25 时期的历史命名。
     ///
-    /// D25 起取代 git remote——远端绑定从 git config 移到应用配置
-    /// （本地不再有 git 仓库）。旧版用户的该字段为空而 git remote
-    /// 存在时，由一次性迁移读取（见 sync.rs 迁移注释）。
+    /// 存 id 而非完整 URL：Gist API 只按 id 定位，URL 里的用户名段不参与
+    /// 寻址，存 id 可避免把可变的展示信息写进绑定。
     pub remote_repo: Option<String>,
 
-    /// 新绑定未指定仓库时的默认仓库名（2026-11-10 从硬编码配置化，
-    /// D38）。仅影响 init / 重新绑定的默认值：已绑定的仓库不受影响
-    /// （远端仓库名是用户的 GitHub 资产，不做迁移）。
-    #[serde(default = "default_repo_name")]
-    pub default_repo_name: String,
+    /// 网络代理 URL（D71，2026-11-27）：全部出网流量走此代理。
+    ///
+    /// 支持 `http` / `https` / `socks5` / `socks5h`，由
+    /// [`crate::net::validate`] 在装载入口校验（这里不做格式约束，容忍
+    /// 手改文件出现非法值——非法值在 `net::configure` 处拒绝并保持原样，
+    /// 回退为「环境变量 > 直连」的默认路径）。
+    /// `None` = 未配置（`HTTP(S)_PROXY` 等环境变量照常生效）。
+    /// 设备本地网络属性，不随同步走。
+    pub proxy_url: Option<String>,
 }
 
 /// [`AppConfig::log_level`] 的默认值（serde default 与 Default 双用）。
 fn default_log_level() -> String {
     "info".to_string()
-}
-
-/// [`AppConfig::default_repo_name`] 的默认值（serde default 与 Default
-/// 双用），单一来源是 [`crate::github::DEFAULT_REPO_NAME`]。
-fn default_repo_name() -> String {
-    crate::github::DEFAULT_REPO_NAME.to_string()
 }
 
 impl Default for AppConfig {
@@ -89,7 +92,7 @@ impl Default for AppConfig {
             last_sync_sha: None,
             push_pending: false,
             remote_repo: None,
-            default_repo_name: default_repo_name(),
+            proxy_url: None,
         }
     }
 }
@@ -122,6 +125,10 @@ impl AppConfig {
 
     /// 写回 `config.toml`（原子写：先写临时文件再改名，避免半截文件）。
     ///
+    /// D73 起代理凭据（低敏本机网络凭据）可进本文件，写入统一收紧 0600
+    /// （unix 门控；与 github-credentials.json 的文件化先例同理由，D56）。
+    /// 存量文件随下一次保存自动收紧。
+    ///
     /// # Errors
     /// - [`Error::Serde`] / [`Error::Io`]：序列化或写盘失败。
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
@@ -129,6 +136,14 @@ impl AppConfig {
             .map_err(|e| Error::Serde(format!("failed to serialize config.toml: {e}")))?;
         let tmp = dirs.config_path.with_extension("toml.tmp");
         std::fs::write(&tmp, raw)?;
+        // rename 前收紧临时文件权限（unix）：让 0600 与内容同帧生效，不留
+        // "宽权限内容已就位"的窗口。设权限失败不阻塞保存（权限是加固项
+        // 而非功能项，文件本就位于用户私有数据目录）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         // 直接 rename 原子覆盖（Windows MoveFileExW REPLACE_EXISTING）——
         // 先删后改名会留下"旧已删新未到"的窗口（2026-10-31 审查修复，
         // 与 atomic_write_vault 同模式）
@@ -170,13 +185,66 @@ mod tests {
         assert_eq!(back.last_sync_at.as_deref(), Some("2026-10-23T00:00:00Z"));
     }
 
-    /// 旧版 config（无 `default_repo_name` 字段）加载后按缺省值补齐
-    /// （D38 配置化兼容）。
+    /// 旧版 config（含 `default_repo_name` 字段——D74 起字段已删）加载
+    /// 后静默容忍（D72 未知字段容忍的回归锁）。
     #[test]
-    fn legacy_config_gets_default_repo_name() {
-        let toml_src = "tombstone_days = 30\nauto_push = true\nauto_lock_minutes = 10\n";
-        let cfg: AppConfig = toml::from_str(toml_src).expect("旧格式解析失败");
-        assert_eq!(cfg.default_repo_name, crate::github::DEFAULT_REPO_NAME);
-        assert_eq!(cfg.default_repo_name, "makara-vault");
+    fn legacy_config_with_removed_field_still_loads() {
+        let toml_src = "tombstone_days = 30\nauto_push = true\nauto_lock_minutes = 10\ndefault_repo_name = \"makara-vault\"\n";
+        let cfg: AppConfig = toml::from_str(toml_src).expect("含已删字段的旧格式解析失败");
+        assert_eq!(cfg.tombstone_days, 30);
+        assert_eq!(cfg.remote_repo, None);
+    }
+
+    /// D71：`proxy_url` 保存回读 roundtrip；旧文件无该字段时补默认 None。
+    #[test]
+    fn proxy_url_roundtrip_and_legacy_default() {
+        // 旧文件（无 proxy_url）→ None
+        let cfg: AppConfig =
+            toml::from_str("tombstone_days = 30\nauto_push = true\nauto_lock_minutes = 10\n")
+                .expect("旧格式解析失败");
+        assert_eq!(cfg.proxy_url, None);
+
+        // 写入后回读一致
+        let cfg: AppConfig = toml::from_str(
+            "tombstone_days = 30\nauto_push = true\nauto_lock_minutes = 10\nproxy_url = \"http://127.0.0.1:7897\"\n",
+        )
+        .expect("解析失败");
+        assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
+    }
+
+    /// D72：未知字段容忍——新版写入新字段后，旧版二进制不得解析失败
+    /// （否则触发 `.bad` 备份 + 默认值重置，绑定状态看似丢失）。
+    #[test]
+    fn unknown_field_is_tolerated() {
+        let toml_src = "tombstone_days = 30\nauto_push = true\nauto_lock_minutes = 10\nsome_future_field = \"whatever\"\n";
+        let cfg: AppConfig = toml::from_str(toml_src).expect("未知字段不得导致解析失败");
+        assert_eq!(cfg.tombstone_days, 30);
+    }
+
+    /// D73：保存后权限 0600（代理凭据可进本文件；与 github-credentials.json
+    /// 的文件化加固同款，unix 门控）。
+    #[cfg(unix)]
+    #[test]
+    fn save_tightens_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp =
+            std::env::temp_dir().join(format!("mak-cfg-perm-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).expect("创建临时目录失败");
+        let dirs = AppDirs {
+            config_dir: tmp.clone(),
+            repo_dir: tmp.join("repo"),
+            vault_path: tmp.join("repo/vault.mkv"),
+            config_path: tmp.join("config.toml"),
+            check_cache_path: tmp.join("check_cache.json"),
+            lock_path: tmp.join("vault.lock"),
+            from_env: false,
+        };
+        AppConfig::default().save(&dirs).expect("保存失败");
+        let mode = std::fs::metadata(&dirs.config_path)
+            .expect("配置文件应存在")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "config.toml 必须是 0600");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

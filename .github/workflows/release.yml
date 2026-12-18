@@ -57,12 +57,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Inject GitHub App client secret (embedded)
-        shell: bash
-        env:
-          MYAPIKEY_CLIENT_SECRET: ${{ secrets.MYAPIKEY_CLIENT_SECRET }}
-        run: printf '%s' "$MYAPIKEY_CLIENT_SECRET" > client-secret.txt
-
       - name: Build (release)
         run: cargo build --release -p myapikey-cli --target ${{ matrix.target }}
 
@@ -135,17 +129,6 @@ jobs:
           workspaces: .
           key: windows-gui
 
-      # 与本地 dev 一致的调用方式：从 crate 根调用 ui 内的 tauri CLI，
-      # beforeBuildCommand（npm run build）由 CLI 以 ui/ 为工作目录执行。
-      # workspace 根在仓库根目录，NSIS 产物落在 <repo>/target/release/bundle/nsis/。
-      - name: Inject GitHub App client secret (embedded, GUI)
-        shell: bash
-        env:
-          MYAPIKEY_CLIENT_SECRET: ${{ secrets.MYAPIKEY_CLIENT_SECRET }}
-        run: |
-          printf '%s' "$MYAPIKEY_CLIENT_SECRET" > client-secret.txt
-          printf '%s' "$MYAPIKEY_CLIENT_SECRET" > crates/myapikey-core/client-secret.txt
-
       - name: Build GUI installer
         working-directory: crates/myapikey-gui
         shell: bash
@@ -191,16 +174,6 @@ jobs:
         with:
           workspaces: .
           key: macos-gui
-
-      # 与 Windows GUI job 同款注入：core 的 build.rs 从仓库根与 crate
-      # 目录两处读 client-secret.txt（缺注入 = 用户自动续期失败）
-      - name: Inject GitHub App client secret (embedded, GUI)
-        shell: bash
-        env:
-          MYAPIKEY_CLIENT_SECRET: ${{ secrets.MYAPIKEY_CLIENT_SECRET }}
-        run: |
-          printf '%s' "$MYAPIKEY_CLIENT_SECRET" > client-secret.txt
-          printf '%s' "$MYAPIKEY_CLIENT_SECRET" > crates/myapikey-core/client-secret.txt
 
       - name: Build GUI bundle
         working-directory: crates/myapikey-gui

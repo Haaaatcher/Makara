@@ -107,42 +107,6 @@ fn main() {
                 let _ = win.set_icon(solid);
             }
 
-            // ---- 启动主动续期(2026-11-03):令牌过期/临近过期时静默
-            // 换新,用户启动应用即恢复可用,不必等第一次同步撞 401;
-            // 凭据库独立于 vault 会话,无需解锁。
-            // 仅「GitHub 明确拒绝」(令牌被吊销/卸载 App 即全令牌撤销、
-            // 或本机凭据链残缺)才 emit auth-invalid 显示重新授权引导;
-            // 网络抖动类失败不打扰——断网启动曾误导用户重授权
-            // (2026-11-05 审查:与 diagnose 的断网误判同类),下次点
-            // 同步的被动续期会如实报错。
-            // 文件日志:启动注入目录 + 按 config 设级别(设置页变更即时生效)
-            myapikey_core::log::init(&shared.dirs.config_dir);
-            myapikey_core::log::set_level(&shared.config().log_level);
-            myapikey_core::log::info("app", "startup");
-
-            let refresh_handle = app.handle().clone();
-            let refresh_shared = std::sync::Arc::clone(&shared);
-            std::thread::spawn(move || {
-                // 错开启动 IO 尖峰;晚几秒续期无影响(提前量 10 分钟)
-                std::thread::sleep(Duration::from_secs(2));
-                let Ok(client_id) = myapikey_core::github::effective_client_id() else {
-                    return;
-                };
-                if let Err(e) =
-                    myapikey_core::github::try_refresh_if_expired(&refresh_shared.dirs, &client_id)
-                {
-                    // 完整原因落文件日志;网络抖动不再 emit(2026-11-05):
-                    // 只有 GitHub 明确拒绝才弹「授权已失效」引导
-                    let msg = e.to_string();
-                    myapikey_core::log::error("startup", &format!("token refresh failed: {msg}"));
-                    let revoked =
-                        msg.contains("GitHub refused") || msg.contains("no refresh token stored");
-                    if revoked {
-                        let _ = refresh_handle.emit("auth-invalid", msg);
-                    }
-                }
-            });
-
             // ---- 自动锁线程：周期检查空闲，超时销毁会话并通知前端 ----
             // D32：会话存活期间滚动续期记住副本（TTL 与自动锁定同一时长）——
             // 持续使用的会话跨重启也保持免输；锁定/空闲到期由 lock_if_idle
@@ -263,21 +227,20 @@ fn main() {
             commands::change_passphrase,
             commands::status,
             commands::diagnose_github,
-            commands::github_install_url,
             commands::export_records,
             commands::import_records,
             commands::get_settings,
             commands::set_settings,
             commands::init_start,
             commands::forget_github_token,
-            commands::init_device_authorized,
+            commands::bind_github,
             commands::open_external,
             commands::init_finish,
-            commands::github_reauthorize,
             commands::fetch_models,
             commands::app_version,
             commands::check_update,
             commands::apply_update,
+            commands::proxy_test,
             commands::supply_targets,
             commands::supply_target_options,
             commands::supply_fit,
