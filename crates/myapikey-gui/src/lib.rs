@@ -10,8 +10,8 @@
 //! - 解锁密码只在内存（会话）与凭据库（TTL 记忆）；
 //! - 错误信息一律英文且不包含任何凭据。
 
-// 钥匙串授权引导（keychain_hint）仅 macOS 存在，Windows 编译时剥离，
-// 导入随 cfg 门控——否则 Windows clippy 报 unused import
+// 钥匙串授权引导（keychain_hint / keychain_hint_ack）仅 macOS 存在，
+// Windows 编译时剥离，导入随 cfg 门控——否则 Windows clippy 报 unused import
 #[cfg(target_os = "macos")]
 use myapikey_core::build_id;
 use myapikey_core::check_cache::CheckCache;
@@ -224,10 +224,12 @@ pub struct StatusView {
 /// - **读**（`settings_view`）：`proxy_url` 恒为**不含 userinfo 的基础地址**，
 ///   凭据拆解进 `proxy_username` / `proxy_password`（percent-decode 后的
 ///   原文，前端密码框原生掩码）——回填即所见；
-/// - **写**（`set_settings`）：凭据两者皆 `None` → `proxy_url` **原样**校验
-///   存储（粘贴的带凭据完整 URL 不被改写）；任一有值 → 经
-///   [`myapikey_core::net::compose`] 组合 percent-encode 进单一 `proxy_url`
-///   （config 格式零变化，D72 兼容面不扩大）。
+/// - **写**（`set_settings`）：凭据两者皆 `None` = 未请求认证 → `proxy_url`
+///   **原样**校验存储（粘贴的带凭据完整 URL 不被改写）；请求了认证（任一
+///   凭据非 `None`）→ 经 [`myapikey_core::net::compose`] 组合 percent-encode
+///   进单一 `proxy_url`（config 格式零变化，D72 兼容面不扩大），且用户名与
+///   密码都必须有值、地址必须非空——残缺配置（D76）由 compose 拒绝，整体
+///   不落盘。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsView {
     pub remote: Option<String>,
@@ -240,10 +242,12 @@ pub struct SettingsView {
     /// `None` = 直连（环境变量照常生效）。展示端负责打码。
     #[serde(default)]
     pub proxy_url: Option<String>,
-    /// 代理认证用户名（D73；读 = 拆解回填，写 = `None` 视为不设置）。
+    /// 代理认证用户名（D73；读 = 拆解回填，写 = `None` 表示未请求认证）。
     #[serde(default)]
     pub proxy_username: Option<String>,
     /// 代理认证密码（D73；仅经 IPC 组合落盘，不单独存储、不进日志）。
+    /// 写入时与用户名同理：`None` = 未请求认证，`Some("")` = 请求了却留空，
+    /// 属残缺配置（D76）。
     #[serde(default)]
     pub proxy_password: Option<String>,
 }
@@ -337,9 +341,13 @@ pub fn remembered_status(sh: &Shared) -> Result<bool> {
     Ok(keychain::get_with_expiry(&sh.dirs).ok().flatten().is_some())
 }
 
-/// 解锁页是否应显示钥匙串授权引导（D57）：仅新构建后的首次调用为
-/// true——检测内部会写回构建指纹，确认一次后不再提示。一次性事件
-/// 故独立于 [`GuiState`] 状态快照。
+/// 解锁页是否应显示钥匙串授权引导（D57）：当前构建尚未提示过时为 true。
+///
+/// **只检测不记录**（D79）：引导面板只在解锁页渲染，而启动可能落在初始
+/// 化页（未初始化的机器、删库重装）。若在检测时就把构建指纹写回，首次
+/// 打开不是解锁页的新构建会被白白消耗，之后永远提示不到——2026-12-22
+/// 靶机验收实测即此路径。记录改由面板实际显示后的 [`keychain_hint_ack`]
+/// 完成。一次性事件故独立于 [`GuiState`] 状态快照。
 ///
 /// **仅 macOS**（D70 用户实测反馈）：钥匙串 ACL 授权弹窗是 macOS 特有
 /// 机制，Windows Credential Manager / Linux Secret Service 无此弹窗，
@@ -351,12 +359,32 @@ pub fn keychain_hint(sh: &Shared) -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        build_id::is_new_build(&sh.dirs.config_dir, &exe)
+        build_id::is_unseen_build(&sh.dirs.config_dir, &exe)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = sh;
         false
+    }
+}
+
+/// 登记钥匙串授权引导面板已实际显示（D79）：写回当前构建指纹，之后
+/// 同一构建的 [`keychain_hint`] 返回 `false`。幂等——解锁页因语言切换、
+/// 自动锁定等重复渲染时前端会重复调用。不失败：指纹读取或写入失败只是
+/// 下次多提示一次，不值得向用户报错。
+///
+/// **仅 macOS**，与 [`keychain_hint`] 对称；其他平台没有该面板，空操作。
+pub fn keychain_hint_ack(sh: &Shared) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        build_id::mark_build_seen(&sh.dirs.config_dir, &exe);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = sh;
     }
 }
 
@@ -1322,7 +1350,8 @@ pub fn settings_view(sh: &Shared) -> Result<SettingsView> {
 /// 保存设置。
 ///
 /// # Errors
-/// 配置写盘失败。
+/// 代理地址非法或认证配置不完整（core `net::compose` 透传，整体不落盘）、
+/// gist 地址非法、配置写盘失败。
 pub fn set_settings(sh: &Shared, s: &SettingsView) -> Result<()> {
     let mut cfg = sh.config();
     cfg.tombstone_days = s.tombstone_days;
@@ -1333,18 +1362,15 @@ pub fn set_settings(sh: &Shared, s: &SettingsView) -> Result<()> {
     myapikey_core::log::set_level(&cfg.log_level);
     // 网络代理（D71/D73）：与 remote 同模式——校验通过才赋值，失败整体
     // 回滚不留半保存态；落盘后进程内即时装载（同 log_level 全局量先例）。
-    // 凭据契约见 SettingsView 文档：皆 None → 原样（粘贴完整 URL 保留）；
-    // 任一有值 → compose 组合（字段优先）
-    cfg.proxy_url = match s.proxy_url.as_deref().map(str::trim) {
-        Some(u) if !u.is_empty() => {
-            let user = s.proxy_username.as_deref().map(str::trim);
-            let pass = s.proxy_password.as_deref();
-            let user = user.filter(|v| !v.is_empty());
-            let pass = pass.filter(|v| !v.is_empty());
-            Some(myapikey_core::net::compose(u, user, pass)?)
-        }
-        _ => None,
-    };
+    // 凭据契约见 SettingsView 文档。完整性由 compose 把关（D76）：凭据
+    // 只给其一或留空、带凭据而地址为空 → 拒绝——`Some("")` 原样下传，
+    // 不得在这里折叠成 None，否则「勾选了认证却没填」又会被当成未请求认证
+    // 放行。无认证 + 空地址时 compose 返回空串（= 未配置）
+    let user = s.proxy_username.as_deref().map(str::trim);
+    let pass = s.proxy_password.as_deref();
+    let url = s.proxy_url.as_deref().map_or("", str::trim);
+    cfg.proxy_url =
+        Some(myapikey_core::net::compose(url, user, pass)?).filter(|composed| !composed.is_empty());
     // 远端统一存 gist id（D74，parse_binding 只接受 gist 形态）；清空 =
     // 解绑（2026-10-26 修复：此前静默保留旧远端，设置页显示为空但同步
     // 仍在跑，UI 与实际背离）。解析成功后才统一落盘——解析失败时其他
@@ -2259,6 +2285,46 @@ mod tests {
     }
 
     const PASS: &str = "gui-test-passphrase";
+
+    /// 代理认证完整性（D76）：勾选认证却凭据不全（空串下传）、或带凭据而
+    /// 地址为空，保存整体拒绝且不落盘；未请求认证（双 None）不受影响。
+    #[test]
+    fn set_settings_rejects_incomplete_proxy_auth() {
+        let sh = shared("settings-proxy-auth");
+        let base = settings_view(&sh).expect("读设置失败");
+
+        // 残缺矩阵：双空 / 只有用户名 / 只有密码 / 带凭据而地址为空
+        let cases: [(Option<&str>, Option<&str>, Option<&str>); 4] = [
+            (Some("http://127.0.0.1:7890"), Some(""), Some("")),
+            (Some("http://127.0.0.1:7890"), Some("bob"), None),
+            (Some("http://127.0.0.1:7890"), None, Some("s3cret")),
+            (None, Some("bob"), Some("s3cret")),
+        ];
+        for (url, user, pass) in cases {
+            let mut bad = base.clone();
+            bad.proxy_url = url.map(str::to_string);
+            bad.proxy_username = user.map(str::to_string);
+            bad.proxy_password = pass.map(str::to_string);
+            assert!(
+                set_settings(&sh, &bad).is_err(),
+                "残缺认证配置必须被拒绝: {url:?} / {user:?}"
+            );
+            let stored = AppConfig::load(&sh.dirs).expect("回读配置");
+            assert_eq!(stored.proxy_url, None, "校验失败不得落盘");
+        }
+
+        // 未请求认证：只存地址，照常通过
+        let mut plain = base.clone();
+        plain.proxy_url = Some("http://127.0.0.1:7890".into());
+        plain.proxy_username = None;
+        plain.proxy_password = None;
+        set_settings(&sh, &plain).expect("无认证的代理应保存成功");
+        let stored = AppConfig::load(&sh.dirs).expect("回读配置");
+        assert_eq!(stored.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+
+        myapikey_core::net::configure(None).expect("复位进程级代理状态");
+        let _ = std::fs::remove_dir_all(&sh.dirs.config_dir);
+    }
 
     #[test]
     fn set_settings_rewrites_remember_ttl_immediately() {

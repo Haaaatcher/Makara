@@ -11,7 +11,7 @@ cargo clippy -- -D warnings    # lint，要求零警告
 cargo fmt                      # 格式化（提交前运行）
 ```
 
-环境：开发机 Windows（`x86_64-pc-windows-msvc`，2026-12-10 自 macOS 迁入）。crates.io 依赖走 rsproxy 镜像（`~/.cargo/config.toml`；旧 macOS 环境的 `localhost:7897` 代理不适用，勿搬）。macOS 真机验证与签名构建走 `ssh makara-mac`（Apple Silicon；靶机经 ZeroTier 连接 `10.2.58.173`，ssh config 别名 `makara-mac`，远端为 POSIX shell，命令用 `&&`）；别名首选后量子混合钥匙 `mldsa44-ed25519`，只有 OpenSSH 10.x 客户端认该类型——Git Bash 自带的 `ssh` 是 9.9 会退回 Ed25519，要用后量子钥匙就以 `"/c/Program Files/OpenSSH/ssh.exe" -o PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com makara-mac` 调用（`scripts/sync-macos.sh` 已固定；该选项不能写进 `~/.ssh/config`，否则 9.x 客户端报错退出）；发布构建由 CI 完成，本地 Windows 步骤保留于下方开发循环。
+环境：开发机 Windows（`x86_64-pc-windows-msvc`，2026-12-10 自 macOS 迁入）。crates.io 依赖走 rsproxy 镜像（`~/.cargo/config.toml`；旧 macOS 环境的 `localhost:7897` 代理不适用，勿搬）。macOS 真机验证与签名构建走 `ssh makara-mac`（Apple Silicon；靶机经 ZeroTier 连接 `10.2.58.173`，ssh config 别名 `makara-mac`，远端为 POSIX shell，命令用 `&&`）；登录钥匙只配 Ed25519（2026-12-22 定调：稳定优先，不配后量子钥匙——`mldsa44-ed25519` 类型 9.x 客户端不认、靶机 sshd 也不接受，配了只会每次连接报 Load key 警告；`scripts/sync-macos.sh` 直接用 PATH 里的 `ssh`/`scp`）；发布构建由 CI 完成，本地 Windows 步骤保留于下方开发循环。
 
 ## 项目速览
 
@@ -36,8 +36,10 @@ cargo fmt                      # 格式化（提交前运行）
   - **禁止**：用圆括号或破折号**夹带补充说明**——"它是什么/为什么"的解释要并入短句，或缩进两空格独立成提示行（GUI 用 hover 提示）
   - **允许且推荐**：用括号**呈现选项与伴随信息**——输入提示的 Enter 语义 `(Enter keeps current)`、示例 `(e.g. OpenAI primary)`、伴随状态 `(HTTP 401)`、默认值/约束标注 `(private)`、`(optional)` 等，这类括号让主信息与伴随信息层次分明，起更好的提示作用
   - 界限：括号内是**同一信息的组成部分**（选项、状态、示例、约束）→ 可用；括号内是**岔开的解释**（原因、后果、指引）→ 改短句或独立行
+  - **GUI 占位符规则**（2026-12-19 用户定调，两条）：①占位符的职责是**交代格式**——标签已说明填什么、没有格式要交代的字段**不放占位符**（代理用户名、编辑抽屉的名称 / Base URL / API key / 备注均已去除；去除时以 `aria-label` 保留可访问名称）；②需要放时灰色文本**本身就是提示**，示例值直接写——**不加 `e.g.` / `如`、不加括号**（`(e.g. http://127.0.0.1:7897)` → `http://127.0.0.1:7897`，`e.g. DeepSeek-V4.1, …` → `DeepSeek-V4.1, …`）。上条「示例 `(e.g. OpenAI primary)`」仅适用于 CLI 输入提示的标签（标签即提示本体，没有灰色层可依）
 - **提示词简约六则**（2026-10-31 定调"简约是设计风格"，CLI 与 GUI 一致执行）：一句一事（现象一句话，出路/细节缩进下一行）；删可推断的（"successfully""可随时重新绑定"这类用户自己能推断的话不写）；动词开头（指令句动词打头，状态句"名词+状态"）；错误 = 现象 + 出路（第一句短现象，紧跟缩进的出路，不铺原因链）；术语统一（bind/unbind、vault、record 全产品一词）；双语各自成文（中文按中文习惯写，不逐字翻译英文）
 - **GUI 文案遵循 Apple HIG Writing/Labels**（2026-11-11 采纳）：英文一律 **sentence case**（禁 ALL CAPS 强调，专有名词除外）；按钮与动作标签**动词开头**、1–3 词、无句末标点（完整句说明可用句号）；**toast 提示一律无句末标点**（2026-11-13 拍板：中英文皆然，短句气泡形态加句号视觉突兀；正文段落不受此限）；**避免行话与实现细节**（tombstone/purge 等内部术语不进用户界面）；术语全产品一致（passphrase、record、bind——D32 语义的延伸执行）。中文侧不受英文大小写规则约束，仍按「双语各自成文」。出处：https://developer.apple.com/design/human-interface-guidelines/writing
+- **GUI 表单校验惰性化**（2026-12-19 用户定调）：必填 / 完整性校验在用户**实际使用**该配置的动作上才做——点「测试连接」「应用」「保存」之类；勾选、聚焦、输入、失焦的中间态一律不标红不报错（勾选「需要认证」只展开字段，缺项提示等到点「测试连接」才出现）。自动保存表单里不完整的草稿静默挂起——不落盘、不报错，填全后的下一次提交自然保存；落盘规则本身不放松（残缺配置永远不写盘）
 - **注释尽可能详细**（我的明确要求，优先于"少注释"的社区习惯）：
   - 所有公开项（pub 函数/类型/常量）必须有 `///` 文档注释，写清用途、参数、返回值，并按惯例补 `# Errors`、`# Panics`、`# Safety` 章节
   - 每个模块/文件以 `//!` 开头说明该模块的职责与边界

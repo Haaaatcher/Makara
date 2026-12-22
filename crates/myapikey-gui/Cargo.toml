@@ -3,7 +3,7 @@ name = "myapikey-gui"
 description = "MyApiKey 窗口前端（Tauri 2，仅发布 Windows）"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

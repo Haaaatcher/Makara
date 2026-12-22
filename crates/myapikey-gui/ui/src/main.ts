@@ -218,6 +218,20 @@ function flagInvalid(input: HTMLInputElement | HTMLSelectElement): void {
   input.focus();
 }
 
+/** 设置行的行内错误：与 [`fieldError`] 同语义（红框 + 聚焦 + 再次输入自动
+ * 清除），但挂在行容器末尾——设置页是横向行，提示要独占第二行并贴控件
+ * 左缘（布局见 `.setting-row.validation`）。一行只有一个输入框，重复标错
+ * 先清旧提示，不叠加。 */
+function rowError(row: HTMLElement, input: HTMLInputElement, msg: string): void {
+  flagInvalid(input);
+  row.querySelectorAll(".field-err").forEach((n) => n.remove());
+  const err = document.createElement("p");
+  err.className = "field-err";
+  err.textContent = msg;
+  row.append(err);
+  input.addEventListener("input", () => err.remove(), { once: true });
+}
+
 /** 与 core::store::is_valid_remote_url 同规则的 TS 版：任何显式 scheme
  * （https/ssh/git/file…）或本地绝对路径（/ 、盘符、\\）放行，只拒
  * 裸域名笔误。
@@ -628,11 +642,7 @@ const STRINGS: Record<string, [string, string]> = {
   // 编辑抽屉
   addTitle: ["Add record", "添加记录"],
   editTitle: ["Edit record", "编辑记录"],
-  recordName: ["Record name", "记录名称"],
   protoCustomLabel: ["Custom protocol label", "自定义协议名"],
-  baseUrl: ["Base URL", "Base URL"],
-  apiKey: ["API key", "API key"],
-  notesOpt: ["Notes", "备注"],
   modelsOpt: ["Models", "模型"],
   nameLabel: ["Name", "名称"],
   protoLabel: ["Type", "类型"],
@@ -643,7 +653,8 @@ const STRINGS: Record<string, [string, string]> = {
   pickAll: ["Select all", "全选"],
   pickNone: ["Clear", "清空"],
   pickAdd: ["Add {0} selected", "添加所选 {0} 个"],
-  modelsHint: ["e.g. DeepSeek-V4.1, press Enter or +", "如 DeepSeek-V4.1，回车或 + 添加"],
+  // 占位符即提示：示例值直接写，不加 e.g. / 如（2026-12-19 定调）
+  modelsHint: ["DeepSeek-V4.1, press Enter or +", "DeepSeek-V4.1，回车或 + 添加"],
   addModel: ["+", "+"],
   removeModel: ["Remove model", "删除模型"],
   modelsEmpty: ["No models yet — add manually or fetch.", "暂无模型——手动添加，或点「获取」拉取。"],
@@ -766,6 +777,10 @@ const STRINGS: Record<string, [string, string]> = {
   proxyAuth: ["Authentication required", "需要认证"],
   proxyUsername: ["Username", "用户名"],
   proxyPassword: ["Password", "密码"],
+  // 完整性闸门（D76）：勾选认证后地址、用户名、密码皆必填，缺项行内标出
+  proxyUrlRequired: ["Proxy address is required", "请填写代理地址"],
+  proxyUserRequired: ["Username is required", "请填写用户名"],
+  proxyPassRequired: ["Password is required", "请填写密码"],
 };
 
 /**
@@ -985,8 +1000,9 @@ function fmtSyncResult(v: SyncView): string {
 // 启动路由
 // ---------------------------------------------------------------------------
 
-/** 钥匙串授权引导是否显示（D57）：新构建首次 `gui_state` 为 true，后端
- * 已随检测写回指纹——本次会话内解锁页提示一次即可，之后不再打扰。 */
+/** 钥匙串授权引导是否显示（D57）：当前构建尚未提示过为 true。后端只检测
+ * 不记录（D79）——引导面板只在解锁页渲染，启动落在初始化页时不能消耗
+ * 「新构建」标记；面板实际显示后才登记（见 renderUnlock）。 */
 let keychainHintVisible = false;
 
 async function boot(): Promise<void> {
@@ -1661,10 +1677,14 @@ function renderUnlock(afterLock: boolean): void {
   brandH.append(brandMark(), el("span", "brand", "Makara"), langToggle(() => renderUnlock(afterLock)));
   card.append(brandH);
   // 钥匙串授权引导（D57）：系统弹窗文案不可自定义，应用内预告补位——
-  // 新构建首次打开时以「示意图 + 说明」面板呈现一次，让用户带着预期
-  // 去点「始终允许」（2026-11-13 升级：一行提示条 → 图文面板）
+  // 新构建后首次渲染解锁页时以「示意图 + 说明」面板呈现一次，让用户
+  // 带着预期去点「始终允许」（2026-11-13 升级：一行提示条 → 图文面板）
   if (keychainHintVisible) {
     card.append(keychainGuide());
+    // 面板已实际显示，登记「本构建已提示」（D79）：标记不在启动时消耗，
+    // 首次打开落在初始化页的新构建留到这里的第一次解锁页。fire-and-forget
+    // ——登记失败只是下次多提示一次；重复渲染（语言切换）重入是幂等的
+    void invoke("keychain_hint_ack").catch(() => undefined);
   }
   if (afterLock) {
     card.append(el("p", "muted", t("lockedHint")));
@@ -2618,8 +2638,11 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
   drawer.append(el("h2", "", existing ? t("editTitle") : t("addTitle")));
 
   // 导入面板已随 D20（2026-10-27）移除——抽屉回归纯表单
+  // 占位符只用于交代格式：抽屉各字段上方已有小标签（见下方 field()），
+  // 复读标签的灰色文本属语义冗余，一律不放（2026-12-19 定调，同设置页
+  // 代理用户名框）；原由 placeholder 兼任的可访问名称改由 aria-label 承担
   const name = el("input", "input");
-  name.placeholder = t("recordName");
+  name.setAttribute("aria-label", t("nameLabel"));
   name.value = existing?.name ?? "";
 
   const protoWrap = el("div", "field-row");
@@ -2649,7 +2672,7 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
 
   const baseUrl = el("input", "input");
   baseUrl.type = "url";
-  baseUrl.placeholder = t("baseUrl");
+  baseUrl.setAttribute("aria-label", t("baseUrlLabel"));
   baseUrl.value = existing?.base_url ?? "";
 
   // key 输入：默认掩码；新增时直接可输入，编辑时点眼睛取回明文。
@@ -2658,7 +2681,7 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
   const keyWrap = el("div", "field-row");
   const key = el("input", "input grow");
   key.type = "password";
-  key.placeholder = t("apiKey");
+  key.setAttribute("aria-label", t("apiKeyLabel"));
   key.autocomplete = "off";
   const reveal = el("button", "btn btn-icon");
   reveal.type = "button";
@@ -2691,7 +2714,7 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
   }
 
   const notes = el("input", "input");
-  notes.placeholder = t("notesOpt");
+  notes.setAttribute("aria-label", t("notesLabel"));
   notes.value = existing?.notes ?? "";
 
   // 模型列表编辑器（D21 models 字段）：chip 逐项展示 + 输入框添加 +
@@ -2757,13 +2780,15 @@ function openDrawer(existing: RecordView | null, onSaved: () => Promise<void>): 
     syncPickAdd();
   };
   pickSearch.addEventListener("input", renderPickList);
-  // Enter/Escape 不冒泡（2026-10-31 审查修复：抽屉的"INPUT 内 Enter=保存"
-  // 会提前落盘并丢掉未合并的勾选）；Enter 语义对齐 modelsInput = 添加所选
+  // 搜索框内 Enter 不承担任何动作（D80）：过滤逐键即时生效，没有"提交
+  // 搜索"这一步；添加所选只由面板底部的按钮承担——绑成添加会与搜索框
+  // 的直觉语义冲突（已选项自动预勾选，输入检索词后一回车面板即被合并
+  // 关闭，过滤结果随之消失）。Enter/Escape 仍不冒泡：抽屉的"INPUT 内
+  // Enter=保存"会提前落盘并丢掉未合并的勾选，Escape 会关掉抽屉
   pickSearch.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       ev.stopPropagation();
-      if (picked.size > 0) pickAdd.click();
     } else if (ev.key === "Escape") {
       ev.stopPropagation();
     }
@@ -3410,19 +3435,30 @@ async function renderSettings(
   );
 
   // ---- 网络代理（D71/D73）：全部出网流量走此代理。即时保存（blur/Enter），
-  // 校验由后端把关（失败整体不落盘，toast 现象并回退输入框）；Test 用
+  // 地址格式由后端把关（失败整体不落盘，toast 现象并回退输入框）；Test 用
   // 表单现值（先测后存，未保存的值也能测）。认证（D73）：勾选后展开
   // 用户名/密码框，提交时后端组合 percent-encode 进 proxy_url——密码不明文
-  // 显示、特殊字符密码安全 roundtrip
+  // 显示、特殊字符密码安全 roundtrip。
+  // 完整性闸门（D76）：「需要认证」是「此代理要凭据」的声明——地址、
+  // 用户名、密码三项齐备才允许保存与测试。校验是惰性的（2026-12-19 用户
+  // 定调）：检查发生在用户**实际使用**代理的时刻（点「测试连接」），勾选、
+  // 输入、失焦的中间态不标红不报错——表单还在填写中被标红是打扰；凭据
+  // 不全的保存尝试静默挂起，填全后的下一次提交自然保存。三行都是
+  // validation 行：行内错误要独占第二行
   const h2Network = el("h2", "", t("networkSection"));
   let proxyUrl = s.proxy_url ?? "";
   let proxyUser = s.proxy_username ?? "";
   let proxyPass = s.proxy_password ?? "";
-  const proxyRow = el("div", "setting-row");
+  const proxyRow = el("div", "setting-row validation");
+  // 地址 + 测试按钮收进单一容器：validation 行是两列 grid（label | 控件）
+  const urlCtl = el("div", "field-row");
   const proxyInput = el("input", "input");
   proxyInput.type = "text";
   proxyInput.value = proxyUrl;
-  proxyInput.placeholder = "(e.g. http://127.0.0.1:7897)";
+  // 占位符只用于交代格式：地址框以示例呈现支持的 scheme + host:port，
+  // 灰色文本本身就是提示，不加 e.g. 与括号（2026-12-19 定调）。示例
+  // 语言中立，故不进双语字典（同绑定页 gist 地址占位符）
+  proxyInput.placeholder = "http://127.0.0.1:7897";
   proxyInput.style.width = "200px";
   // 认证区（D73）：勾选「需要认证」展开；初始态 = 存储值是否带凭据
   let proxyAuth = proxyUser !== "" || proxyPass !== "";
@@ -3435,7 +3471,7 @@ async function renderSettings(
   userInput.type = "text";
   userInput.dataset.field = "proxyUser";
   userInput.value = proxyUser;
-  userInput.placeholder = "(e.g. proxyuser)";
+  // 用户名框不放占位符：标签已说明填什么，没有格式需要交代
   userInput.autocomplete = "off";
   userInput.style.width = "200px";
   const passInput = el("input", "input");
@@ -3444,56 +3480,106 @@ async function renderSettings(
   passInput.value = proxyPass;
   passInput.autocomplete = "off";
   passInput.style.width = "200px";
-  const userRowEl = el("div", "setting-row");
+  const userRowEl = el("div", "setting-row validation");
   userRowEl.append(el("label", "", t("proxyUsername")), userInput);
   // 密码行：复用 passField 的眼睛切换（label 行内嵌 passField 容器）
-  const passRowEl = el("div", "setting-row");
+  const passRowEl = el("div", "setting-row validation");
   passRowEl.append(el("label", "", t("proxyPassword")), passField(passInput));
+  // 展开与否跟随勾选框（表单态），不跟随已落盘的镜像值——勾选后凭据
+  // 没填全时两者并不一致
   const syncAuthRows = (): void => {
-    userRowEl.classList.toggle("hidden", !proxyAuth);
-    passRowEl.classList.toggle("hidden", !proxyAuth);
+    userRowEl.classList.toggle("hidden", !authCheck.checked);
+    passRowEl.classList.toggle("hidden", !authCheck.checked);
   };
   syncAuthRows();
+  // 清掉代理三行的行内错误（表单完整或取消勾选时）
+  const clearProxyErrors = (): void => {
+    const targets: [HTMLElement, HTMLInputElement][] = [
+      [proxyRow, proxyInput],
+      [userRowEl, userInput],
+      [passRowEl, passInput],
+    ];
+    for (const [row, input] of targets) {
+      input.classList.remove("input-invalid");
+      row.querySelectorAll(".field-err").forEach((n) => n.remove());
+    }
+  };
+  // 完整性判断：未勾选认证恒为完整；勾选则地址、用户名、密码皆须有值。
+  // 只判断、不标注——标注留给「实际使用」的时刻
+  const proxyFormComplete = (): boolean => {
+    if (!authCheck.checked) return true;
+    return (
+      proxyInput.value.trim() !== "" && userInput.value.trim() !== "" && passInput.value !== ""
+    );
+  };
+  // 把缺项标出来（红框 + 行内提示），只在用户实际使用代理配置时调用。
+  // 标注顺序故意从下往上——每次标注都会把焦点移到该框，最后标的那个
+  //（第一个缺项）留住焦点
+  const showProxyErrors = (): void => {
+    const require = (row: HTMLElement, input: HTMLInputElement, filled: boolean, msg: string): void => {
+      if (!filled) rowError(row, input, msg);
+    };
+    require(passRowEl, passInput, passInput.value !== "", t("proxyPassRequired"));
+    require(userRowEl, userInput, userInput.value.trim() !== "", t("proxyUserRequired"));
+    require(proxyRow, proxyInput, proxyInput.value.trim() !== "", t("proxyUrlRequired"));
+  };
   authCheck.addEventListener("change", () => {
-    proxyAuth = authCheck.checked;
     syncAuthRows();
-    // 勾选状态本身即一次保存意图：关掉 = 清凭据（后端按皆 None 原样存）
-    void saveProxy(t("proxySaved"));
+    if (!authCheck.checked) {
+      // 取消勾选 = 清凭据，立即保存（不需要凭据，必然完整）
+      saveProxy(t("proxySaved"));
+      return;
+    }
+    // 勾选只展开字段，不校验：表单已经完整（如取消后再勾选、输入框里还
+    // 留着值）才顺带保存，否则把焦点交给第一个空框、静默等待填写
+    clearProxyErrors();
+    if (proxyFormComplete()) saveProxy(t("proxySaved"));
+    else if (proxyInput.value.trim() === "") proxyInput.focus();
+    else if (userInput.value.trim() === "") userInput.focus();
+    else passInput.focus();
   });
   // 测试结果走 toast（D73 用户反馈：不用区块内状态行；与保存反馈同款
   // 气泡，✔/⚠ 由 toast 的 ok 形态区分，文案无句末标点）
   const testBtn = el("button", "btn btn-small", t("testConnection"));
-  testBtn.addEventListener("click", () =>
+  testBtn.addEventListener("click", () => {
+    // 「实际使用」的时刻：完整性在这里才检查，缺项标红并聚焦第一个缺项
+    if (!proxyFormComplete()) {
+      showProxyErrors();
+      return;
+    }
+    clearProxyErrors();
     void withBusy(testBtn, t("testingConnection"), async () => {
       try {
         const ms = await invoke<number>("proxy_test", {
           url: proxyInput.value.trim(),
-          username: proxyAuth ? userInput.value.trim() : null,
-          password: proxyAuth ? passInput.value : null,
+          username: authCheck.checked ? userInput.value.trim() : null,
+          password: authCheck.checked ? passInput.value : null,
         });
         toast(t("proxyWorks", ms));
       } catch (e) {
         toast(syncUserError(String(e)), false);
       }
-    }),
-  );
-  proxyRow.append(el("label", "", t("proxyLabel")), proxyInput, testBtn);
+    });
+  });
+  urlCtl.append(proxyInput, testBtn);
+  proxyRow.append(el("label", "", t("proxyLabel")), urlCtl);
   // Enter = 提交（与 blur 同语义），不意外换行/提交表单
   proxyInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") proxyInput.blur();
   });
   // 保存代理三字段（D73 契约：认证勾选才带凭据，未勾选 null = 后端按
-  // 原样存 URL）。失败回退全部表单态与本地镜像值
+  // 原样存 URL）。不完整 = 静默挂起：不落盘、不报错，也不碰镜像值——镜像值
+  // 是其他设置即时保存时的代理载荷来源，没填完的认证配置不会混进别的
+  // 保存；缺项提示留给「测试连接」那个实际使用的时刻。后端拒绝（如地址
+  // 格式非法）时整体回退表单与镜像值
   const saveProxy = (savedToast: string): void => {
-    const prev = {
-      url: proxyUrl,
-      user: proxyUser,
-      pass: proxyPass,
-      auth: authCheck.checked,
-    };
+    if (!proxyFormComplete()) return;
+    clearProxyErrors();
+    const prev = { url: proxyUrl, user: proxyUser, pass: proxyPass, auth: proxyAuth };
     proxyUrl = proxyInput.value.trim();
     proxyUser = userInput.value.trim();
     proxyPass = passInput.value;
+    proxyAuth = authCheck.checked;
     void (async () => {
       const okSave = await persistSettings(savedToast);
       if (!okSave) {
@@ -3501,11 +3587,11 @@ async function renderSettings(
         proxyUrl = prev.url;
         proxyUser = prev.user;
         proxyPass = prev.pass;
+        proxyAuth = prev.auth;
         proxyInput.value = prev.url;
         userInput.value = prev.user;
         passInput.value = prev.pass;
         authCheck.checked = prev.auth;
-        proxyAuth = prev.auth;
         syncAuthRows();
       }
     })();
@@ -3547,6 +3633,9 @@ async function renderSettings(
       return true;
     } catch (e) {
       toast(syncUserError(String(e)), false);
+      // 已落盘的代理态自身残缺（旧版允许只存用户名）时，保存才会撞上凭据
+      // 校验：把缺项标出来，免得用户只看到一句后端错误
+      if (proxyAuth) showProxyErrors();
       return false;
     }
   }

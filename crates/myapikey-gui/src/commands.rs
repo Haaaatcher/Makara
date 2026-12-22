@@ -45,12 +45,22 @@ pub async fn gui_state(state: State<'_, SharedState>) -> Result<crate::GuiState,
         .map_err(|e| err_str(&e))
 }
 
-/// 解锁页钥匙串授权引导（D57）：新构建首次为 true，检测即确认（写回
-/// 构建指纹）。文件 IO 放线程池。
+/// 解锁页钥匙串授权引导是否应显示（D57）：当前构建尚未提示过为 true。
+/// 只检测不记录（D79）。文件 IO 放线程池。
 #[tauri::command]
 pub async fn keychain_hint(state: State<'_, SharedState>) -> Result<bool, String> {
     let shared = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || crate::keychain_hint(&shared))
+        .await
+        .map_err(|e| join_err(&e))
+}
+
+/// 登记钥匙串授权引导面板已实际显示（D79）：之后同一构建不再提示。
+/// 幂等；文件 IO 放线程池。
+#[tauri::command]
+pub async fn keychain_hint_ack(state: State<'_, SharedState>) -> Result<(), String> {
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || crate::keychain_hint_ack(&shared))
         .await
         .map_err(|e| join_err(&e))
 }
@@ -431,23 +441,26 @@ pub async fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
 
 /// 网络代理连通测试（D71/D73，网络操作放线程池）：候选值**现测不落盘**
 /// （先测后存的设计，表单未保存的值也能测）；URL 空串/None = 按默认路径
-/// （环境变量/直连）测。凭据非空时经 net::compose 组合 percent-encode
-/// （与 set_settings 同一编码单源）。成功返回耗时毫秒，失败返回现象。
+/// （环境变量/直连）测。凭据经 net::compose 组合 percent-encode（与
+/// set_settings 同一编码单源）。成功返回耗时毫秒，失败返回现象。
 #[tauri::command]
 pub async fn proxy_test(
     url: Option<String>,
     username: Option<String>,
     password: Option<String>,
 ) -> Result<u128, String> {
-    // 空白按「未配置」语义处理（与 net::validate 的空串约定一致）
+    // 空白按「未配置」语义处理（与 net::validate 的空串约定一致）；凭据
+    // 原样下传——完整性由 compose 把关（D76），空串不得在这里折叠成
+    // None，否则「勾选了认证却没填」会被当成未请求认证放行
     let url = url.filter(|s| !s.trim().is_empty());
-    let user = username.filter(|s| !s.trim().is_empty());
-    let pass = password.filter(|s| !s.is_empty());
+    let username = username.map(|s| s.trim().to_string());
     tauri::async_runtime::spawn_blocking(move || {
-        let candidate = match (&url, user.as_deref(), pass.as_deref()) {
-            (Some(u), user, pass) => Some(myapikey_core::net::compose(u, user, pass)?),
-            _ => None,
-        };
+        let candidate = myapikey_core::net::compose(
+            url.as_deref().unwrap_or(""),
+            username.as_deref(),
+            password.as_deref(),
+        )?;
+        let candidate = (!candidate.is_empty()).then_some(candidate);
         myapikey_core::net::check_connectivity(
             candidate.as_deref(),
             std::time::Duration::from_secs(10),

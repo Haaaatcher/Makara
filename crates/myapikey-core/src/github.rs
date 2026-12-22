@@ -14,6 +14,9 @@ use serde::Serialize;
 const KEYCHAIN_ACCOUNT: &str = "github";
 /// D75 前的辅助凭据条目（刷新令牌 / 过期时刻 / 调试用 client secret）。
 /// 令牌不再轮换后它们已无读写方，仅在此列出供解绑时清理，避免残留。
+/// 只在非 macOS 平台编译：macOS 的令牌走凭据文件（D56），解绑不碰
+/// 凭据库（见 [`keychain_delete_token`]），那边没有使用方。
+#[cfg(not(target_os = "macos"))]
 const LEGACY_ACCOUNTS: [&str; 3] = ["github-refresh", "github-expires", "github-client-secret"];
 
 /// GitHub 官方文档：管理 personal access token（创建令牌的指引页）。

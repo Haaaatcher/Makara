@@ -3,7 +3,7 @@ name = "myapikey-core"
 description = "MyApiKey 核心逻辑库：数据模型、vault 加解密、git 同步、key 校验"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

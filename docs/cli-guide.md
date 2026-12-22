@@ -214,7 +214,8 @@ makara remote proxy http://127.0.0.1:7897   # 设置：校验格式后保存，�
 makara remote proxy                          # 查看当前代理（凭据打码显示）
 makara remote proxy --unset                  # 清除，恢复直连
 makara remote proxy http://proxy.example.com:8080 --user myname --password-stdin <密码文件
-                                            # 需要认证的代理：密码走 stdin 首行，不进命令行与历史
+                                            # 需要认证的代理：密码走 stdin 首行，不进命令行与历史；
+                                            # --user 与密码必须成对，缺一即拒绝、不落盘
 ```
 
 支持 `http` / `https` / `socks5` / `socks5h`；优先级：显式配置 > `HTTP(S)_PROXY` 等环境变量 > 直连。`init` 之前就能设置，窗口应用与 CLI 共用同一份配置。

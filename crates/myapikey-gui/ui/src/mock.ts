@@ -135,6 +135,9 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
     case "keychain_hint":
       // mock 常显 true：便于浏览器目检解锁页引导条样式
       return ok(true as T);
+    case "keychain_hint_ack":
+      // mock 不记录：配合常显 true，每次解锁页都能目检引导条
+      return ok(undefined as T);
     case "init_start": {
       if (s.initialized) return err("already initialized on this machine");
       // 两阶段（对齐真实后端）：init_start 不收主密码。
@@ -584,6 +587,10 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
           );
         }
       }
+      // 认证完整性闸门镜像 core net::compose（D76），让「缺项被拒」的
+      // 契约在浏览器可预览
+      const authErr = mockProxyAuthError(proxy, next.proxy_username, next.proxy_password);
+      if (authErr) return err(authErr);
       // 逐字段合并：前端 SettingsView 不含 mock 自有的 last_sync——
       // 整体替换会让保存设置后"上次同步"清零（2026-10-31 审查采纳）
       s.settings = { ...s.settings, ...next };
@@ -607,6 +614,13 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
     case "check_update":
       return ok({ current_version: "0.1.0-mock", available: false, version: null, notes: null, breaking: false } as T);
     case "proxy_test":
+      // 与 set_settings 同一道认证完整性闸门（镜像 core net::compose）
+      const testAuthErr = mockProxyAuthError(
+        String(args?.url ?? ""),
+        args?.username,
+        args?.password,
+      );
+      if (testAuthErr) return err(testAuthErr);
       // 浏览器 mock 无真实网络栈：延迟返回成功；调试开关 mak-mock-proxy-fail
       // 可预览失败态（设置页状态行的 warn 形态）
       if (localStorage.getItem("mak-mock-proxy-fail")) {
@@ -633,6 +647,21 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
 // （2026-10-31 加入，权重 3 最低）、名称 30 / 域名段 10 / 备注 8 / 路径段 4）
 // ---------------------------------------------------------------------------
 
+
+/** 代理认证完整性校验（镜像 core `net::compose` 的 D76 契约）：凭据必须
+ * 成对，带凭据必须有地址。合法返回 null，否则返回与 core 同文的错误消息
+ * （仅供 mock 交互保真，真实校验单源在 core）。 */
+function mockProxyAuthError(url: string, username: unknown, password: unknown): string | null {
+  const user = typeof username === "string" ? username.trim() : "";
+  const pass = typeof password === "string" ? password : "";
+  if ((user === "") !== (pass === "")) {
+    return "proxy authentication needs both a username and a password";
+  }
+  if (user !== "" && url.trim() === "") {
+    return "proxy authentication needs a proxy URL";
+  }
+  return null;
+}
 
 /** 对齐 core Protocol::search_terms：协议的搜索匹配词（小写）。 */
 function protoSearchTerms(protocol: string): string {

@@ -13,7 +13,7 @@
 ![CI](https://github.com/Haaaatcher/Makara/actions/workflows/ci.yml/badge.svg)
 ![Rust](https://img.shields.io/badge/rust-stable-dea584?logo=rust)
 ![GUI](https://img.shields.io/badge/GUI-Tauri%202-blue)
-![License](https://img.shields.io/badge/license-PolyForm--NC%201.0.0-blue)
+![License](https://img.shields.io/badge/license-MITNC--1.0-blue)
 
 [安装](#-安装) · [快速上手](#-快速上手) · [常见问题](#-常见问题) · [CLI 使用指南](docs/cli-guide.md) · [Agent Skill](#-agent-skillai-智能体集成) · [路线图](#️-路线图) · [设计文档](docs/design.md)
 
@@ -230,7 +230,7 @@ makara remote proxy --unset                  # 清除，恢复直连
 
 GUI 在 **设置 → 网络** 填写并点「测试连接」。支持 `http` / `https` / `socks5` / `socks5h`（Clash 默认混合端口 `http://127.0.0.1:7897`，v2rayN 默认 `socks5://127.0.0.1:10808`，以你的代理软件实际端口为准）。
 
-代理需要认证（公司代理 / 付费代理服务）时，GUI 勾选「需要认证」填写用户名与密码即可；CLI 用 `--user` 加 `--password-stdin`（或终端隐藏输入），凭据会安全组合进保存的代理地址：
+代理需要认证（公司代理 / 付费代理服务）时，GUI 勾选「需要认证」填写用户名与密码，两者缺一则不保存；CLI 用 `--user` 加 `--password-stdin`（或终端隐藏输入），密码同样必填。凭据会安全组合进保存的代理地址：
 
 ```bash
 makara remote proxy http://proxy.example.com:8080 --user myname --password-stdin <密码文件
@@ -284,9 +284,13 @@ cargo fmt                                   # 格式化
 - [x] M4 零外部依赖（2026-10-31）：移除系统 git，同步改 GitHub API 直连
 - [x] M5 macOS 窗口应用适配（v1.2.1）：仅 Apple Silicon，dmg 安装 + 应用内更新
 - [x] M6 生态适配（v1.3.0）：`makara use` 供给 Claude Code 与 Codex CLI，模型映射
-- [x] 追加：客户端网络代理与代理认证；同步后端迁移到 secret gist + 自备 Token（D71–D75）
+- [x] 追加（v1.4.0）：客户端网络代理与代理认证；同步后端迁移到 secret gist + 自备 Token（D71–D75）
 - [ ] Gemini CLI / 通用 `.env` 文件接入（D59 接入顺序 ③）
 
 ## 📄 许可证
 
-[PolyForm Noncommercial 1.0.0](LICENSE)——源码公开，允许以**非商业目的**使用、修改和分发；商业用途需另行获得授权（双许可模式，欢迎联系）。严格意义上属于 source-available 而非 OSI 开源。
+[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)——MIT 式宽松条款：任何人都可以使用、修改、分发、再许可与商用，条件是保留版权与许可声明，再分发与派生作品继续受排除条款约束。
+
+**例外**：Anthropic, PBC 及其关联方、代表其行事的人员，以及其拥有或运营的爬虫、训练 / 评测流水线与产品不获得任何授权；文本与数据挖掘权一并保留，向它们转授无效。
+
+因针对特定主体设限，本协议属于 source-available，不是 OSI 定义的开源协议。v1.3.1 及更早的发布版采用 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)，仍按原协议授权。

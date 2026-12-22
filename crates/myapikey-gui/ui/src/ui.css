@@ -940,6 +940,13 @@ input[type="password"]::-ms-clear {
   width: 200px;
   flex: none;
 }
+/* 可带行内错误的设置行（代理地址/用户名/密码，D76）：横向行放不下提示，
+   行容器改两列 grid——label 与控件仍在第一行，label 始终相对输入框居中
+   （提示出现不跳动），提示独占第二行、贴控件左缘；flex 下 <p> 会挤进同
+   一行。控件一律收进单一容器（输入框或 field-row），行恒为两列 */
+.setting-row.validation { display: grid; grid-template-columns: 1fr auto; row-gap: 0; }
+.setting-row.validation > .field-row { align-items: center; }
+.setting-row.validation > .field-err { grid-column: 2; }
 
 /* ---------------------------------------------------------------------------
  * toast 与忙碌态

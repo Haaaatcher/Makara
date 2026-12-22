@@ -3,7 +3,7 @@ name = "myapikey-cli"
 description = "Makara 终端前端（产出 makara 二进制）"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

@@ -209,6 +209,7 @@ fn main() {
             set_ui_lang,
             commands::gui_state,
             commands::keychain_hint,
+            commands::keychain_hint_ack,
             commands::remembered_status,
             commands::unlock,
             commands::unlock_remembered,

@@ -20,19 +20,9 @@ HOST="makara-mac"
 DEST="Projects"
 TGZ="makara-sync.tgz"
 
-# 客户端固定用 OpenSSH 10.x：ssh config 里 makara-mac 首选后量子混合钥匙
-# （mldsa44-ed25519），Git Bash 自带的 OpenSSH 9.9 不认该类型；未装 10.x
-# 时退回 PATH 里的 ssh，届时走 Ed25519 回退钥匙
-PQ_SSH="/c/Program Files/OpenSSH/ssh.exe"
-PQ_SCP="/c/Program Files/OpenSSH/scp.exe"
-SSH_BIN="$PQ_SSH"; SCP_BIN="$PQ_SCP"; PQ_OPTS=()
-if [ ! -x "$SSH_BIN" ] || [ ! -x "$SCP_BIN" ]; then
-  SSH_BIN="ssh"; SCP_BIN="scp"
-else
-  # 10.x 客户端支持但默认不主动提议后量子签名算法，须显式加入。
-  # 只能走命令行：写进 ~/.ssh/config 会让 9.x 客户端报 Bad key types 退出
-  PQ_OPTS=(-o "PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com")
-fi
+# ssh/scp 直接用 PATH 里的客户端：登录钥匙只有 Ed25519，任何版本的
+# OpenSSH 都认，不需要挑客户端版本，也不需要额外的算法选项
+SSH_BIN="ssh"; SCP_BIN="scp"
 
 ROOT="$(git rev-parse --show-toplevel)"
 NAME="$(basename "$ROOT")"
@@ -58,15 +48,15 @@ tar czf "/tmp/$TGZ" \
   --exclude='.DS_Store' \
   -C "$(dirname "$ROOT")" "$NAME"
 
-"$SSH_BIN" "${PQ_OPTS[@]}" -o BatchMode=yes "$HOST" "mkdir -p '$DEST'"
-"$SCP_BIN" "${PQ_OPTS[@]}" -o BatchMode=yes "/tmp/$TGZ" "$HOST:$DEST/$TGZ"
-"$SCP_BIN" "${PQ_OPTS[@]}" -o BatchMode=yes "/tmp/makara-manifest.txt" "$HOST:$DEST/$NAME/manifest.txt"
+"$SSH_BIN" -o BatchMode=yes "$HOST" "mkdir -p '$DEST'"
+"$SCP_BIN" -o BatchMode=yes "/tmp/$TGZ" "$HOST:$DEST/$TGZ"
+"$SCP_BIN" -o BatchMode=yes "/tmp/makara-manifest.txt" "$HOST:$DEST/$NAME/manifest.txt"
 
-"$SSH_BIN" "${PQ_OPTS[@]}" -o BatchMode=yes "$HOST" "tar -xzf '$DEST/$TGZ' -C '$DEST' && rm -f '$DEST/$TGZ'"
+"$SSH_BIN" -o BatchMode=yes "$HOST" "tar -xzf '$DEST/$TGZ' -C '$DEST' && rm -f '$DEST/$TGZ'"
 
 # 靶机端孤儿清理：脚本经 stdin 送到远端 bash（macOS 自带 bash 3.2，
 # 只用它支持的语法），仓库根路径作为参数传入，避免多层引号转义
-"$SSH_BIN" "${PQ_OPTS[@]}" -o BatchMode=yes "$HOST" bash -s -- "$DEST/$NAME" <<'REMOTE'
+"$SSH_BIN" -o BatchMode=yes "$HOST" bash -s -- "$DEST/$NAME" <<'REMOTE'
 set -euo pipefail
 root="$1"
 manifest="$root/manifest.txt"

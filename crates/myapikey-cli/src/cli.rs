@@ -273,10 +273,11 @@ pub enum RemoteAction {
     Unset,
     /// 网络代理（D71/D73）：无参查看（凭据打码）；带 URL 设置（格式校验通过才落盘，
     /// 保存后即测连通）；--unset 清除。作用于全部出网流量（同步/授权/校验/更新）。
-    /// 认证用 --user（+ --password-stdin），组合 percent-encode 进代理地址。
+    /// 认证用 --user（+ --password-stdin），组合 percent-encode 进代理地址；
+    /// 用户名与密码必须成对（D76）。
     #[command(
         about = "Show, set or clear the network proxy used for all outbound traffic",
-        long_about = "Show, set or clear the network proxy used for all outbound traffic\n\nWith no argument, shows the current proxy (credentials masked).\nWith a URL, validates it, saves it and immediately tests connectivity through it.\n--unset clears the proxy (falls back to HTTP(S)_PROXY env vars, then direct).\n\nFor authenticated proxies pass --user (and --password-stdin, or you will be\nprompted in a terminal); the credentials are percent-encoded into the saved URL."
+        long_about = "Show, set or clear the network proxy used for all outbound traffic\n\nWith no argument, shows the current proxy (credentials masked).\nWith a URL, validates it, saves it and immediately tests connectivity through it.\n--unset clears the proxy (falls back to HTTP(S)_PROXY env vars, then direct).\n\nFor authenticated proxies pass --user (and --password-stdin, or you will be\nprompted for the password in a terminal); both are required and are\npercent-encoded into the saved URL."
     )]
     Proxy {
         /// 代理 URL（http/https/socks5/socks5h，e.g. http://127.0.0.1:7897；省略 = 查看）。

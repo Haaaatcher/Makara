@@ -1564,34 +1564,52 @@ fn remote_proxy(
         }
         // 带 URL：校验通过才落盘（坏格式不留半保存态），保存后即测连通
         (Some(u), false) => {
+            // 空用户名在问密码之前就拒绝：否则先让人输一遍密码再失败
+            if user.map(str::trim) == Some("") {
+                return Err(Error::Usage("--user must not be empty".into()));
+            }
             // 认证来源解析（D73）：--password-stdin 读 stdin 第一行（脚本）；
             // TTY 且给了 --user 时隐藏输入提示（人）；非 TTY 缺来源整体拒绝
-            // 给出路（宁可失败不可半配置）。密码不进命令行参数、不进日志
+            // 给出路（宁可失败不可半配置）。密码不进命令行参数、不进日志。
+            // 认证必须完整（D76）：空密码不再降级为「仅用户名认证」——stdin
+            // 读到空行报错，TTY 下说明后原地重问
             let password = if password_stdin {
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line).map_err(|e| {
                     Error::Usage(format!("failed to read password from stdin: {e}"))
                 })?;
-                let pw = line.trim_end_matches(['\r', '\n']).to_string();
-                (!pw.is_empty()).then_some(pw)
+                match line.trim_end_matches(['\r', '\n']) {
+                    "" => {
+                        return Err(Error::Usage(
+                            "the password read from stdin is empty; proxy authentication needs both --user and a password".into(),
+                        ))
+                    }
+                    pw => Some(pw.to_string()),
+                }
             } else if user.is_some() {
                 if prompt::is_interactive() {
-                    // Enter（空）= 无密码，仅用户名认证
-                    match dialoguer::Password::with_theme(prompt::theme())
-                        .with_prompt("Proxy password")
-                        .allow_empty_password(true)
-                        .interact()
-                    {
-                        Ok(p) => (!p.is_empty()).then_some(p),
-                        Err(_) => {
-                            return Err(Error::Usage(
-                                "password prompt failed; retry with --password-stdin".into(),
-                            ))
+                    loop {
+                        match dialoguer::Password::with_theme(prompt::theme())
+                            .with_prompt("Proxy password")
+                            .allow_empty_password(true)
+                            .interact()
+                        {
+                            // 空回车不接受：认证必须完整，说明后原地重问
+                            Ok(p) if p.is_empty() => {
+                                println!("  Password must not be empty; try again.");
+                            }
+                            Ok(p) => break Some(p),
+                            Err(_) => {
+                                return Err(Error::Usage(
+                                    "password prompt failed; retry with --password-stdin".into(),
+                                ))
+                            }
                         }
                     }
                 } else {
                     return Err(Error::Usage(
-                        "--user needs a password source in non-interactive mode: pass --password-stdin, or omit --user if authentication is username-only".into(),
+                        "--user needs a password in non-interactive mode: pass --password-stdin"
+                            .into(),
                     ));
                 }
             } else {
@@ -1616,12 +1634,13 @@ fn remote_proxy(
 /// 校验并保存代理设置（校验通过才落盘 + 进程内即时装载），返回归一化 URL。
 ///
 /// 认证凭据（D73）经 [`myapikey_core::net::compose`] percent-encode 组合进
-/// 同一个 `proxy_url`（单字段存储，config 格式零变化）；凭据皆空时 URL 原样。
+/// 同一个 `proxy_url`（单字段存储，config 格式零变化）；未请求认证（双
+/// `None`）时 URL 原样。凭据必须成对（D76）：残缺配置由 compose 拒绝。
 ///
 /// 独立成纯落盘函数：连通测试（有网络依赖）留在命令层，本函数可无网单测。
 ///
 /// # Errors
-/// 格式非法（core validate/compose 透传，不落盘）或写盘失败。
+/// 格式非法或认证配置残缺（core validate/compose 透传，不落盘）或写盘失败。
 fn set_proxy(c: &Ctx, url: &str, user: Option<&str>, password: Option<&str>) -> Result<String> {
     let normalized = myapikey_core::net::compose(url, user, password)?;
     let mut cfg = c.config.clone();
@@ -2507,6 +2526,52 @@ mod tests {
         assert_eq!(back.proxy_url.as_deref(), Some(stored.as_str()));
         myapikey_core::net::configure(None).expect("复位进程状态");
         let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+    }
+
+    /// 认证必须完整（D76）：只给用户名、只给密码、用户名或密码留空、带凭据
+    /// 而地址为空——一律拒绝且不落盘，「需要认证」不能以残缺凭据放行。
+    #[test]
+    fn set_proxy_rejects_incomplete_credentials() {
+        let _g = net_lock();
+        let cases: [(&str, Option<&str>, Option<&str>); 4] = [
+            ("user-only", Some("bob"), None),
+            ("pass-only", None, Some("s3cret")),
+            ("empty-user", Some(""), Some("s3cret")),
+            ("empty-pass", Some("bob"), Some("")),
+        ];
+        for (tag, user, pass) in cases {
+            let c = test_ctx(tag);
+            let err = set_proxy(&c, "http://10.0.0.1:8080", user, pass)
+                .expect_err("残缺凭据必须被拒绝")
+                .to_string();
+            assert!(
+                err.contains("needs both a username and a password"),
+                "{tag}: got: {err}"
+            );
+            assert!(!err.contains("s3cret"), "{tag}: 错误信息不得回显凭据");
+            assert!(!c.dirs.config_path.exists(), "{tag}: 校验失败不得落盘");
+            let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+        }
+
+        // 带凭据而地址为空：认证无处可挂，不得静默丢弃凭据
+        let c = test_ctx("no-url");
+        let err = set_proxy(&c, "", Some("bob"), Some("s3cret"))
+            .expect_err("空地址必须被拒绝")
+            .to_string();
+        assert!(err.contains("needs a proxy URL"), "got: {err}");
+        assert!(!c.dirs.config_path.exists(), "校验失败不得落盘");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+
+        // 空 --user 在问密码之前就拒绝（非 TTY 下原本会落到「缺密码来源」）
+        let c = test_ctx("empty-arg");
+        let err = remote_proxy(&c, Some("http://10.0.0.1:8080"), false, Some("  "), false)
+            .expect_err("空用户名必须被拒绝")
+            .to_string();
+        assert!(err.contains("--user must not be empty"), "got: {err}");
+        assert!(!c.dirs.config_path.exists(), "校验失败不得落盘");
+        let _ = std::fs::remove_dir_all(&c.dirs.config_dir);
+
+        myapikey_core::net::configure(None).expect("复位进程状态");
     }
 
     /// 清除：--unset 写回 None 且进程装载复位；未设时幂等不报错。

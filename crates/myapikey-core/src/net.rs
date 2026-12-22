@@ -162,35 +162,56 @@ pub struct SplitProxy {
 ///
 /// 编码单源是 url crate 的 `set_username` / `set_password`（自动
 /// percent-encode）——`#` `/` `@` 等特殊字符密码不经此路径手拼必然破坏
-/// URL 解析。凭据为空（None 或空串）视为「无该段认证」：两者皆空时返回
-/// [`validate`] 归一化结果（原样存储，粘贴的完整 URL 形态不受影响）。
+/// URL 解析。
+///
+/// **认证配置必须完整**（D76）：两个凭据皆 `None` = 未请求认证，返回
+/// [`validate`] 归一化结果（原样存储，粘贴的完整 URL 形态不受影响）；
+/// 只要请求了认证，用户名与密码就必须都有值、地址也必须非空——只给其一、
+/// 给了却留空（`Some("")`）、带凭据而地址为空，一律拒绝而非静默降级。
+/// 理由：「需要认证」却缺一半，落盘后每个请求都以 407 失败，且界面状态
+/// 自相矛盾（勾选了认证、凭据却是空的）。读取路径（[`split`] / [`validate`]）
+/// 不收紧——存量值照常解析与装载，由写入入口的拒绝逼出修正。
+///
 /// 凭据**不做 trim**（空格可能是合法密码字符，前端输入框负责去 accidental
 /// 首尾空白）。
 ///
 /// # Errors
-/// [`Error::Usage`]：scheme 非法（[`validate`] 透传）或 URL 无法解析。
+/// [`Error::Usage`]：scheme 非法（[`validate`] 透传）、URL 无法解析，或
+/// 认证配置不完整（凭据只给其一或留空 / 带凭据而地址为空）。
 pub fn compose(base_url: &str, username: Option<&str>, password: Option<&str>) -> Result<String> {
     let normalized = validate(base_url)?;
-    if normalized.is_empty() {
-        return Ok(String::new());
+    let (user, pass) = match (username, password) {
+        // 未请求认证：空地址 = 未配置（返回空串），非空 = 归一化地址原样存储
+        (None, None) => return Ok(normalized),
+        (Some(user), Some(pass)) => (user, pass),
+        _ => {
+            return Err(Error::Usage(
+                "proxy authentication needs both a username and a password".into(),
+            ))
+        }
+    };
+    // 用户名按 trim 后判空（首尾空白必是手误；密码不 trim，空格可能是合法
+    // 密码字符）——只用于判空，存入的值保持原样
+    if user.trim().is_empty() || pass.is_empty() {
+        return Err(Error::Usage(
+            "proxy authentication needs both a username and a password".into(),
+        ));
     }
-    let user = username.filter(|s| !s.is_empty());
-    let pass = password.filter(|s| !s.is_empty());
-    if user.is_none() && pass.is_none() {
-        return Ok(normalized);
+    if normalized.is_empty() {
+        return Err(Error::Usage(
+            "proxy authentication needs a proxy URL".into(),
+        ));
     }
     let mut parsed = reqwest::Url::parse(&normalized)
         .map_err(|e| Error::Usage(format!("invalid proxy URL: {e}")))?;
     // set_* 只对 cannot-be-a-base URL 返回 Err；scheme 白名单已保证可携带
     // userinfo，Err 分支按内部 bug 处理
     parsed
-        .set_username(user.unwrap_or(""))
+        .set_username(user)
         .map_err(|()| Error::Usage("internal bug: proxy URL cannot carry credentials".into()))?;
-    if let Some(p) = pass {
-        parsed.set_password(Some(p)).map_err(|()| {
-            Error::Usage("internal bug: proxy URL cannot carry credentials".into())
-        })?;
-    }
+    parsed
+        .set_password(Some(pass))
+        .map_err(|()| Error::Usage("internal bug: proxy URL cannot carry credentials".into()))?;
     Ok(parsed.to_string())
 }
 
@@ -377,18 +398,46 @@ mod tests {
 
     #[test]
     fn compose_without_credentials_keeps_base() {
-        // 双空凭据 = 原样（validate 归一化），粘贴的完整 URL 不被改写
+        // 未请求认证 = 原样（validate 归一化），粘贴的完整 URL 不被改写
         assert_eq!(
             compose("http://127.0.0.1:7897", None, None).unwrap(),
             "http://127.0.0.1:7897"
         );
-        // 空串凭据与 None 等价
-        assert_eq!(
-            compose("http://127.0.0.1:7897", Some(""), Some("")).unwrap(),
-            "http://127.0.0.1:7897"
-        );
+        // 空地址 + 无认证 = 未配置（空串）
+        assert_eq!(compose("", None, None).unwrap(), "");
         // 非法 scheme 拒绝（validate 透传）
         assert!(compose("ftp://h", Some("u"), Some("p")).is_err());
+    }
+
+    #[test]
+    fn compose_rejects_incomplete_authentication() {
+        // D76：认证配置必须完整——只给其一、给了却留空，都是残缺配置，
+        // 拒绝而非静默降级为「无认证」
+        let incomplete = [
+            compose("http://10.0.0.1:8080", Some("bob"), None),
+            compose("http://10.0.0.1:8080", None, Some("s3cret")),
+            compose("http://10.0.0.1:8080", Some("bob"), Some("")),
+            compose("http://10.0.0.1:8080", Some(""), Some("s3cret")),
+            compose("http://10.0.0.1:8080", Some(""), Some("")),
+            compose("http://10.0.0.1:8080", Some("  "), Some("s3cret")),
+        ];
+        for res in incomplete {
+            let err = res.expect_err("残缺凭据必须被拒绝").to_string();
+            assert!(
+                err.contains("needs both a username and a password"),
+                "got: {err}"
+            );
+            // 错误信息不得回显凭据
+            assert!(!err.contains("s3cret"), "got: {err}");
+        }
+
+        // 带凭据而地址为空 / 纯空白：认证无处可挂，同样拒绝（不得静默丢弃凭据）
+        for base in ["", "   "] {
+            let err = compose(base, Some("bob"), Some("s3cret"))
+                .expect_err("空地址必须被拒绝")
+                .to_string();
+            assert!(err.contains("needs a proxy URL"), "got: {err}");
+        }
     }
 
     #[test]
@@ -408,11 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn compose_split_username_only_and_split_plain() {
-        // 只有用户名（无密码）；socks5 非 special scheme，url crate 不补尾斜杠
-        let stored = compose("socks5://127.0.0.1:1080", Some("bob"), None).unwrap();
-        assert_eq!(stored, "socks5://bob@127.0.0.1:1080");
-        let view = split(&stored).unwrap();
+    fn split_reads_legacy_username_only_and_plain() {
+        // 存量「仅用户名」存储形态（D76 之前 compose 允许产出）：读取路径
+        // 不收紧，照常拆解回填，缺项由界面标出
+        let view = split("socks5://bob@127.0.0.1:1080").unwrap();
         assert_eq!(view.username.as_deref(), Some("bob"));
         assert_eq!(view.password, None);
 
