@@ -7,6 +7,9 @@
 # 需要 webkit2gtk 系统头文件（会重新引入 D53 刚拔掉的 apt 依赖），且
 # 产品定位 Linux 仅 CLI（D12）；GUI 的编译与测试证据由 macOS 与
 # Windows job 原生覆盖。
+#
+# skill job（D78）不属三平台矩阵：Agent Skill 的可发现性守卫，只在
+# Ubuntu 跑一次，理由与版本纪律见该 job 的注释。
 
 name: ci
 
@@ -101,3 +104,30 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --check
+
+  # Agent Skill 可发现性守卫（D78）。README 推荐的安装方式是
+  # `npx skills add Haaaatcher/Makara -g`（Vercel Labs 的 skills CLI），
+  # 它靠扫描仓库里的 skills/ 目录找 SKILL.md。这里用同一个 CLI 对本地
+  # 路径跑 --list（只列不装）：目录被挪出扫描范围或 frontmatter 写坏时
+  # CI 先红，不用等用户装不上才发现；找不到有效 skill 时退出码非零，
+  # 所以命令本身即断言。有意改名属于变更，随 README 与 design.md 一起改。
+  #
+  # 固定版本：与 docs/design.md §10.1 登记的基准版本一致。发版核对发现
+  # 上游有新版时，先确认新版仍能发现 makara，再同步改这里和登记表。
+  # 关遥测：CI 每次推送都跑，不关会污染 skills.sh 的匿名安装统计。
+  # 独立 job：第三方 CLI 或 npm 源出问题时，不拖累 test / clippy 的信号。
+  skill:
+    name: skill
+    runs-on: ubuntu-24.04
+    env:
+      DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # skills CLI 要求 Node >= 22.20
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check makara skill is discoverable
+        run: npx --yes skills@1.12.2 add . --list

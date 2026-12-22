@@ -134,7 +134,18 @@ makara check         # 校验 key 是否还有效
 
 Makara CLI 天然适合 AI 智能体操作：key 在任何输出中都是掩码、完整 key 只进剪贴板、`add` 支持全参数非交互执行、`use` 写入工具配置前先展示计划。仓库提供现成的 [Agent Skill](skills/makara/SKILL.md)——一份教 AI 编程工具（Claude Code、Codex 等）安全使用 `makara` 的说明书，装好后直接对智能体说「查一下我的 OpenAI key 还有没有效」「把主力 key 配到这个项目」即可。
 
-### 安装方式一：手动
+### 安装方式一：npx skills（推荐）
+
+```bash
+npx skills add Haaaatcher/Makara -g
+```
+
+`-g` 装到用户目录，所有项目可用；命令会列出检测到的 AI 工具，勾选要装给哪些。需要 Node.js ≥ 22.20 和 git，且能访问 GitHub；连不上时先给终端设 `HTTPS_PROXY`，安装走的 clone 会跟随它。
+
+> [!TIP]
+> 无交互场景加 `-y` 跳过确认，并用 `-a` 点名工具，例如 `-y -a claude-code`。只给 `-y` 会装进全部受支持的智能体，而不只是检测到的。
+
+### 安装方式二：手动（无 Node 环境）
 
 ```bash
 mkdir -p ~/.claude/skills/makara
@@ -153,15 +164,12 @@ curl -fsSL https://raw.githubusercontent.com/Haaaatcher/Makara/main/skills/makar
 > [!NOTE]
 > 装在项目级目录并随仓库提交后，团队成员打开仓库即自动获得该 skill。
 
-### 安装方式二：让 AI 智能体来装
+### 让 AI 智能体来装
 
 把下面这段提示词发给你正在用的 AI 智能体即可：
 
 ```text
-请帮我安装 Makara 的 agent skill：
-1. 下载 https://raw.githubusercontent.com/Haaaatcher/Makara/main/skills/makara/SKILL.md
-2. 保存到你的技能目录下的 makara/SKILL.md（目录不存在则创建）：Claude Code 用 ~/.claude/skills/，Codex 用 ~/.codex/skills/，其他工具按你的 skill 发现约定选择个人级目录
-3. 装好后告诉我最终路径，并确认这个 skill 已能被你发现
+请执行 npx skills add Haaaatcher/Makara -g -y -a claude-code 安装 Makara 的 agent skill（Codex 把 claude-code 换成 codex），装完告诉我装到了哪里。
 ```
 
 装好后重开会话生效。
