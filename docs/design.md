@@ -2,7 +2,7 @@
 
 > 版本：v1.4.0
 > 日期：2026-12-23
-> 状态：v1.4.0 发布（M0–M6 完成；D71–D80：客户端网络代理、secret gist 同步、自备 Token 授权、MITNC-1.0 许可证）；D81 为发布后的文档决策（macOS 保持未签名，「已损坏」指引统一），未随版本发布
+> 状态：v1.4.0 发布（M0–M6 完成；D71–D80：客户端网络代理、secret gist 同步、自备 Token 授权、MITNC-1.0 许可证）；D81–D82 为发布后的决策（macOS 保持未签名，「已损坏」指引统一；开发分支工作流），未随版本发布
 
 ---
 
@@ -110,6 +110,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D79 | **钥匙串引导改为「面板显示后才记录」**（2026-12-22 用户验收反馈：Mac 靶机部署新构建后「提示要点始终允许」的引导没出现）：D57 的构建指纹机制在 GUI 侧拆成两步——`build_id::is_unseen_build` 只判断不写记录，启动时 `keychain_hint` 调它；新增 `keychain_hint_ack` 命令，解锁页实际挂上引导面板后调用，经 `build_id::mark_build_seen` 写回指纹（幂等）。CLI 的一步式 `is_new_build_for`（D67）不变——提示紧挨钥匙串读取打印，打印即消费 | 缺口：引导面板只在解锁页渲染，原实现却在启动检测时就写回指纹——首次打开落在初始化页（未初始化的机器、删库重装）时标记被白白消耗，之后同构建永远不再提示；2026-12-22 靶机实测即此路径（21:38 新构建首次打开为初始化页，21:54 完成初始化，解锁页再无引导）。模块本意是「提示过一次后不再打扰」，记录必须跟着显示走；拆成两步后初始化页不消耗标记，同构建的第一次解锁页仍能预告授权弹窗 |
 | D80 | **候选面板搜索框内回车不承担动作**（2026-12-22 用户反馈：获取模型后输入检索词再按回车，过滤结果随之消失——回车被绑成「添加所选」，而已选模型会自动预勾选，于是面板立刻被合并关闭；「回车究竟是搜索还是添加存在语义矛盾」）：编辑抽屉候选复选面板的搜索框内 Enter 一律无动作——过滤逐键即时生效，没有「提交搜索」这一步，添加所选只由面板底部的按钮承担。Enter 仍截断冒泡（抽屉的「INPUT 内 Enter=保存」会提前落盘并丢掉未合并的勾选，2026-10-31 审查修复的防线不变），Escape 仍不关闭抽屉。不变项：手输模型框的 Enter = 添加（占位符 `DeepSeek-V4.1, press Enter or +` 明示，语义无歧义）；CLI 的 D41 勾选式（列表内回车即提交，没有第二个提交入口） | 同一按键在同一面板内兼指「确认搜索」与「添加所选」时，用户无法预期后果；预勾选让回车几乎必然命中添加，检索动作被硬性打断且无挽回提示；按钮已是唯一且显式的提交入口，回车让位不损失任何能力 |
 | D81 | **macOS 保持未签名、未公证，「已损坏」指引统一**（2026-12-23 用户拍板不买 Apple 开发者账号；动因：用户在 Mac 上用浏览器下载 v1.4.0 的 dmg 安装，首开弹「“Makara.app”已损坏，无法打开。你应该将它移到废纸篓」，而 README 当时把「系统设置 → 隐私与安全性 → 仍要打开」排在第一顺位——那是死路）：①**成因**——CI 的 `build-macos-gui` 没有签名身份，app 只有链接器的 ad-hoc 签名，无证书链、无公证票据；浏览器下载给包内每个条目打上 `com.apple.quarantine`，Gatekeeper 启动时判定即「已损坏」并终止进程（靶机 syspolicyd 日志：`Unable to get certificates array`、-67062/-67056、`Terminating process due to Gatekeeper rejection`）。该类弹框**没有**「仍要打开」入口——设置页放行与右键「打开」只对「无法验证开发者 / Apple 无法检查」类弹框生效，那些要求存在证书链；②**唯一出路 = 去掉隔离属性**：`xattr -rd com.apple.quarantine /Applications/Makara.app`，先装进「应用程序」再执行，只做一次——updater 解包写入的文件不带隔离属性（tauri-plugin-updater 2.14.0 源码无相关处理），应用内更新不受影响；`curl` 下载不带隔离属性。命令形态统一为 `-rd`：隔离属性遍布包内全部条目，单文件同样适用，CLI 与 GUI 一个写法；③**指引落位**（用户要求「写到文档显眼的地方」）：README 安装节紧跟下载表格的 WARNING——弹框文案 + 命令；常见问题首条——弹框原文、三步操作、不在「应用程序」与 `Permission denied` 的出路、只做一次；cli-guide 安装节同步命令写法；AGENTS.md 交付提醒与 release.yml 的限制注释同步；**Release 页**——release.yml 的 `body` 固定正文由 action 预置在自动生成的更新日志之前（softprops/action-gh-release 的既定行为，源码核实），每个版本自动带上，手写说明覆盖自动生成内容时保留该段（AGENTS.md 发布流程第 3、6 条），v1.4.0 的 Release 说明已手工补上（2026-12-23，附件未动）。**不采纳**：购买 Apple 开发者账号做 Developer ID 签名 + 公证（用户决定）；用自签证书换取「仍要打开」入口的折中未经实验，不写进文档 | 没有证书链时系统不给 GUI 放行入口，指引必须指向唯一有效的出路；「已损坏」文案会让用户以为安装包坏了，反复重下甚至弃用——「应用没有损坏」与命令必须放在用户第一眼看到的位置；决策落表，免得日后重复提议买账号 |
+| D82 | **开发分支工作流**（2026-12-23 用户拍板采纳）：main 随时可发布——纯文档或小范围单点修复直接在 main 做；跨 crate 批次（core + CLI + GUI + docs）、涉及 vault / 加密 / 同步 / 依赖 / CI 配置或需要 macOS 靶机验证的改动走短生命周期分支（`feat/` / `fix/` / `docs/`，按批次或 ADR 命名），不设 develop / release 长期分支。合并前测试 + clippy + fmt 全绿，合并后删分支；main 禁 force push，个人分支可用 `--force-with-lease`。审批规则不变（代码批次等批准，分支上以 `git diff main...` 供审阅，纯文档批次按既有例外执行）。tag 只从 main 打（`release.yml` 的 `v*` tag 触发不校验分支），热修从 tag 拉 `hotfix/<版本>` 分支、合并回 main 后打 patch tag。CI 仅在 `push main` / `pull_request` 触发，本地分支需 CI 证据时 push 或开自审 PR；`sync-macos.sh` 同步工作区而非 git 分支，切分支后上靶机前核对状态。GitHub main protection 开启：禁 force push 与删除，要求 CI（test / clippy × 三平台、fmt、skill）通过，管理员可自行合并；规则固化入 AGENTS.md「分支与合并纪律」 | 单人仓库此前全部直推 main，半成品与红灯无回退余地；AI 批次大、常跨三端，分支让审阅与合并有明确边界，且避免 design.md 冲突与靶机验证错位；短生命周期 + 不强制 PR 保持单人效率 |
 
 ---
 
@@ -406,7 +407,7 @@ makara import <file>             # 导入（按 updated_at 新者胜）
 
 ## 10. 分发
 
-- CI（GitHub Actions）三平台矩阵：`ci.yml` 每次 push/PR 跑三平台 `cargo test` + `clippy` + `fmt`（2026-11-12 落地，D54；Linux 仅 core/CLI——GUI 需 webkit2gtk 系统头文件，见 D12），另有单平台 `skill` job 守 Agent Skill 可发现性（D78）；`release.yml` 发版构建带 Rust/npm 缓存。
+- CI（GitHub Actions）三平台矩阵：`ci.yml` 每次 push/PR 跑三平台 `cargo test` + `clippy` + `fmt`（2026-11-12 落地，D54；Linux 仅 core/CLI——GUI 需 webkit2gtk 系统头文件，见 D12），另有单平台 `skill` job 守 Agent Skill 可发现性（D78）；`release.yml` 发版构建带 Rust/npm 缓存。main 分支受保护（D82）：禁止 force push 与删除，要求上述 CI 检查（test / clippy × 三平台、fmt、skill）通过，管理员可自行合并。
 - Release 产物：四平台 CLI 压缩包（单 bin `makara`，各附 `.sha256`——Linux x64 / macOS aarch64 / macOS x86_64 / Windows MSVC，D40/D52）；GUI 安装包 **Windows（nsis）+ macOS（dmg，仅 Apple Silicon，D26/D54）**，各带 `.sig` 签名 + `latest.json`（`windows-x86_64` 与 `darwin-aarch64` 双平台键）。
 - 更新器产物链（D16）：CI secrets 注入签名密钥；`scripts/make-latest-json.py` 生成清单（带版本一致性断言）；macOS updater 机制件 `.app.tar.gz` 由 `createUpdaterArtifacts` 自动产出（D54）。
 - macOS：无 Apple 开发者账号，产物未签名/公证（D81，2026-12-23 用户拍板不买）。浏览器下载的 dmg 首开被 Gatekeeper 以「已损坏，无法打开」弹框拦截并终止进程，CLI 二进制同样被拦截，且没有「仍要打开」入口；唯一出路 `xattr -rd com.apple.quarantine <文件或 .app>`，只做一次——updater 解包写入的文件不带隔离属性，应用内更新链路（验签）不受影响；curl 下载不带隔离属性，无此问题。指引由 README 安装节的 WARNING、常见问题首条与每个 Release 页顶部的固定正文承载。

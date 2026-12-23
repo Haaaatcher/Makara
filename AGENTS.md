@@ -68,6 +68,15 @@ cargo fmt                      # 格式化（提交前运行）
 
 按既有工作方式固化为流水线（2026-10-26 整理）。
 
+### 分支与合并纪律（2026-12-23 决议）
+
+1. **main 随时可发布**：纯文档或小范围单点修复可直接在 main 上做；跨 crate 批次（core + CLI + GUI + docs）、涉及 vault / 加密 / 同步 / 依赖 / CI 配置、或需要 macOS 靶机双端验证的改动，一律走短生命周期分支（`feat/…` / `fix/…` / `docs/…`，按批次或 ADR 命名）。不设 develop / release 长期分支。
+2. **合并前验证**：分支上跑完「本地验证」所列命令（测试 + clippy + fmt）并全绿后合入 main；合并用 `--ff-only` 或 `--no-ff`，合完删除分支；批次分支生命周期控制在一次任务内（几小时到一两天），不积压长期分支。重操作需并行时每个 agent 独立分支 / 工作树，不共享工作区。
+3. **审批不变**：代码批次的提交 / 合并 / 推送仍按「需要先征得同意」等批准（先在分支上给出 `git diff main...` 供审阅）；纯文档批次按既有例外执行。main 禁止 force push，个人分支可用 `--force-with-lease`。
+4. **CI 与靶机注意**：`ci.yml` 只在 `push main` 与 `pull_request` 触发——本地未 push 的分支没有 CI，需要三平台证据时 push 分支或开自审 PR，验证后删分支；`scripts/sync-macos.sh` 同步的是工作区内容而非 git 分支，切分支后上靶机前先确认靶机源码对应哪个分支。
+5. **发布**：tag 只从 main 打——`release.yml` 对 `v*` tag 无分支限制，任意分支推 tag 都会触发发布构建；热修从出错 tag 拉 `hotfix/<版本>` 分支，修完合并回 main 后在 main 上打 patch tag。
+6. **main 保护**：GitHub branch protection 已开启——禁止 force push 与删除、要求 CI 检查（`test` / `clippy` × 三平台、`fmt`、`skill`）通过；管理员可自行合并，不要求外部评审。
+
 ### 每次改动的开发循环
 
 1. **改前**：核对任务理解与边界，有偏差先问；动 core 前跑 `cargo test` 确认基线
@@ -94,7 +103,7 @@ cargo fmt                      # 格式化（提交前运行）
    - `cargo build --release -p myapikey-cli` 后 `cargo install --path crates/myapikey-cli --force`，即时更新我的 `makara`
    - 交互类改动用管道喂输入冒烟（顺带覆盖非 TTY 降级路径）
 6. **测试数据纪律**：一律用 `MYAPIKEY_HOME` 指向临时目录隔离，**绝不碰我的真实数据目录**（Windows `%APPDATA%\myapikey`、macOS `~/Library/Application Support/myapikey`）；需要清我的本地状态时先整目录备份（`myapikey.bak-<日期>`）再动，删完报告清单
-7. **文档同步**：行为/架构变更记入 `docs/design.md`（ADR 表或对应章节），规则变更同步本文件；全程不做 `git commit` / `git push`（等我批准）
+7. **文档同步**：行为/架构变更记入 `docs/design.md`（ADR 表或对应章节），规则变更同步本文件；提交与推送按「需要先征得同意」执行
 
 ### 发布流程（tag / GitHub Release）
 
@@ -105,7 +114,7 @@ cargo fmt                      # 格式化（提交前运行）
 2. **签名构建（GUI）**：注入 `TAURI_SIGNING_PRIVATE_KEY`（私钥路径）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（取值见 `%USERPROFILE%\.tauri\myapikey-updater-README.txt`）再构建，产出安装包 + `.sig` 签名
 3. **更新清单**：`python scripts/make-latest-json.py <版本> [--breaking]` 生成 `latest.json`；破坏性版本**必须** `--breaking`——应用内守卫靠 notes 首行 `[breaking]` 标记与主版本提升双判定；Release notes **必须提及用户可见行为变化**（如 D50 的 stdout/stderr 分流——既有用户脚本的重定向假设会变），并**保留 macOS 首开指引段**——`release.yml` 的 `body` 让 CI 建的 Release 自动把它预置在更新日志之前（D81），手写说明覆盖自动生成内容时这一段照抄保留
 4. **CI 前置（一次性）**：仓库 Settings → Secrets 配置 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件内容）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-5. **打 tag**：`v<版本>` push 后 GitHub Actions 自动构建四平台 CLI 与 Windows GUI（签名）并挂 Release 附件
+5. **打 tag**：从 main 打 `v<版本>`（tag 只能来自 main，见分支与合并纪律第 5 条）；push 后 GitHub Actions 自动构建四平台 CLI 与 Windows GUI（签名）并挂 Release 附件
 6. **发布核对**：附件齐全（GUI exe + `.sig` + `latest.json` + CLI 四平台压缩包）；破坏性版本确认 notes 首行标记；Release 页顶部有 macOS 首开提示段（D81）；`makara update` 与 GUI"检查更新"都能发现新版本
 7. **发布后**：在干净环境装新版走一遍冒烟（init → add → sync 链路）
 
