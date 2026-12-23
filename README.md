@@ -61,8 +61,15 @@
 
 CLI 压缩包里只有一个可执行文件 `makara`，解压后放进 `PATH` 即可，之后的升级可以交给 `makara update`。
 
-> [!NOTE]
-> macOS 产物没有 Apple 签名与公证，浏览器下载的文件首次打开会被 Gatekeeper 拦截：到「系统设置 → 隐私与安全性」点「仍要打开」，或执行 `xattr -d com.apple.quarantine <文件>`。用 `curl` 下载的文件不带隔离属性，不受影响。
+> [!WARNING]
+> **macOS 首次打开提示「已损坏，无法打开」——应用没有损坏。** macOS 产物没有 Apple 签名与公证，浏览器下载的文件带隔离属性，会被 Gatekeeper 直接拦截，且没有「仍要打开」入口。在终端执行一条命令即可，只需做一次：
+>
+> ```bash
+> xattr -rd com.apple.quarantine /Applications/Makara.app   # 窗口应用
+> xattr -rd com.apple.quarantine makara                     # CLI
+> ```
+>
+> 弹框原文与 Makara.app 不在「应用程序」文件夹时的做法见[常见问题](#-常见问题)。
 
 ### 从源码安装（需要 Rust 工具链）
 
@@ -175,6 +182,34 @@ curl -fsSL https://raw.githubusercontent.com/Haaaatcher/Makara/main/skills/makar
 装好后重开会话生效。
 
 ## ❓ 常见问题
+
+<details>
+<summary><b>macOS：打开 Makara 提示「已损坏，无法打开」？</b></summary>
+
+<br>
+
+**应用没有损坏，这是 Gatekeeper 的拦截。** macOS 产物没有 Apple 签名与公证，浏览器下载的安装包带隔离属性，系统对这类应用一律弹出：
+
+> “Makara.app”已损坏，无法打开。你应该将它移到废纸篓。
+
+点「取消」，不要移到废纸篓。这个弹框没有放行入口：「系统设置 → 隐私与安全性」里不会出现「仍要打开」，右键「打开」同样无效。去掉隔离属性即可正常使用：
+
+1. 把 Makara.app 拖进「应用程序」文件夹
+2. 打开「终端」，粘贴执行：
+   ```bash
+   xattr -rd com.apple.quarantine /Applications/Makara.app
+   ```
+3. 双击打开 Makara
+
+Makara.app 放在别的位置：把 Makara.app 拖进终端窗口即可补全实际路径。
+
+提示 `Permission denied`：在命令前加 `sudo`。
+
+只需做这一次，之后的应用内更新不受影响。
+
+用 `curl` 下载的文件不带隔离属性，不受影响。只对从本项目 [Releases](https://github.com/Haaaatcher/Makara/releases/latest) 下载的安装包这样做，不要给来路不明的应用去掉隔离属性。
+
+</details>
 
 <details>
 <summary><b>macOS：首次打开弹出钥匙串授权？</b></summary>

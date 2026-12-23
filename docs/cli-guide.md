@@ -333,7 +333,7 @@ cargo install --git https://github.com/Haaaatcher/Makara --no-default-features m
 安装后得到一个命令 `makara`。要装已发布的指定版本，在源码安装命令上加 `--tag v<版本号>`。
 
 > [!NOTE]
-> macOS 产物没有 Apple 签名与公证：浏览器下载的二进制首次运行会被 Gatekeeper 拦截，执行 `xattr -d com.apple.quarantine makara` 即可；用 `curl` 下载的文件不带隔离属性。
+> macOS 产物没有 Apple 签名与公证：浏览器下载的二进制首次运行会被 Gatekeeper 拦截，执行 `xattr -rd com.apple.quarantine makara` 即可；用 `curl` 下载的文件不带隔离属性。窗口应用的 dmg 首开同样被拦，弹框写的是「已损坏」，做法见 [README 常见问题](../README.md#-常见问题)。
 
 > [!NOTE]
 > `--no-default-features` 关闭的是 Linux 的 Secret Service 密码记忆后端：

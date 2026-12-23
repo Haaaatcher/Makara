@@ -9,9 +9,9 @@
 # macOS GUI 的 dmg 安装包（build-macos-gui job，D54）。
 # macOS 提供 aarch64（Apple Silicon）与 x86_64 两个包。
 #
-# 已知限制（如实记录）：未购买 Apple 开发者账号，产物未签名/公证，
-# 浏览器下载的文件带隔离属性，首次运行需 `xattr -d com.apple.quarantine <文件>`；
-# 用 curl 下载则无此问题（README 指引用 curl）。
+# 已知限制（如实记录，D81：2026-12-23 用户拍板不买 Apple 开发者账号）：产物未签名/公证，
+# 浏览器下载的文件带隔离属性，首次运行被 Gatekeeper 拦截且没有「仍要打开」入口，
+# 唯一出路 `xattr -rd com.apple.quarantine <文件或 .app>`；用 curl 下载则无此问题。
 
 name: release
 

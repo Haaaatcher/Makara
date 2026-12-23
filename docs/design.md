@@ -1,8 +1,8 @@
 # Makara 设计文档
 
 > 版本：v1.4.0
-> 日期：2026-12-22
-> 状态：v1.4.0 发布（M0–M6 完成；D71–D80：客户端网络代理、secret gist 同步、自备 Token 授权、MITNC-1.0 许可证）
+> 日期：2026-12-23
+> 状态：v1.4.0 发布（M0–M6 完成；D71–D80：客户端网络代理、secret gist 同步、自备 Token 授权、MITNC-1.0 许可证）；D81 为发布后的文档决策（macOS 保持未签名，「已损坏」指引统一），未随版本发布
 
 ---
 
@@ -28,6 +28,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 - ❌ 不做 GUI 应用内部存储的凭证供给（Cursor / Cline / Cherry Studio 等的 SQLite / state.vscdb——D59 划定，这类场景降级为剪贴板 + 设置指引）
 - ❌ 不做扫描导入与通用配方引擎（扫描磁盘既有配置反向导入、`[[field]]` 字段映射引擎——D17–D23 已删除不复活；D59 恢复的是逐个生态的定向适配，shell 环境变量单项供给也不做）
 - ❌ 不做生物识别解锁（Windows Hello / Touch ID——2026-10-30 讨论后否决：增加攻击面与平台耦合，收益不成比例）
+- ❌ 不做 Apple 签名与公证（不购买 Apple 开发者账号——2026-12-23 用户拍板，D81；代价是浏览器下载的 macOS 产物首开被 Gatekeeper 以「已损坏」拦截，靠文档指引 `xattr -rd` 化解）
 
 ---
 
@@ -108,6 +109,7 @@ Makara 是一个跨平台（Windows / macOS / Linux）的 AI API 凭证记录与
 | D78 | **Agent Skill 分发接入 `npx skills`**（2026-12-22 用户提出、方案经用户采纳；动因：此前只能手动 curl 拷贝 SKILL.md，用户得先弄清各家工具的技能目录）：①**推荐入口 = Vercel Labs 的 `skills` CLI**（skills.sh 生态）——`npx skills add Haaaatcher/Makara -g`，README 列为安装方式一，手动 curl 降为方式二（无 Node 环境兜底）；「让 AI 智能体来装」的提示词由三步下载改为执行同一条命令；**命令名纪律**：npm 上 `skill`（单数）是无关的第三方包（`tonglei100/skill`），文档一律写 `skills`；②**仓库布局不变**：`skills/<name>/SKILL.md` 本就在 CLI 的发现目录内（`skills/` 等容器目录扫 3 层），frontmatter 维持必填的 `name` + `description`，**不填 `license`**（MITNC-1.0 无 SPDX 标识，与 D77 ④ 同调；许可声明随仓库 LICENSE，不随单文件 SKILL.md 走——与手动 curl 时一致）；③**非交互语义（2026-12-22 实测）**：`-y` 跳过确认，不配 `-a` 时装进**全部受支持**的智能体（约 50 个，不只检测到的——全新机器上同样如此），所以给智能体的提示词以 `-a` 点名工具（Claude Code `claude-code`、Codex `codex`）；推荐 `-g` 装到用户目录（个人凭证工具，全项目可用；隔离实测——伪造 HOME 下 `-g -y -a claude-code` 落 `~/.claude/skills/makara`，项目目录零写入），项目级安装会在项目根生成 `skills-lock.json`；④**漂移防线**：`skills` CLI 版本登记入 §10.1，纳入 D69 发版核对；CI 新增单平台 `skill` job，以**固定版本**对本地路径跑 `add . --list`——目录被挪出扫描范围或 frontmatter 写坏时先红（找不到有效 skill 退出码非零，2026-12-22 实测），发版核对后同步升级该固定版本；CI 关闭遥测（`DISABLE_TELEMETRY`），不污染 skills.sh 的匿名安装统计；⑤**依赖如实声明**：分发依赖第三方 CLI 与 skills.sh 目录（收录机制未公开、按匿名安装遥测排名；`skills.sh/Haaaatcher/Makara` 页面 2026-12-22 仍 404，待首次真实安装后确认），产品运行时零依赖不受影响（D25）；前置条件 Node ≥ 22.20、git、GitHub 可达——CLI 走 git clone，`makara remote proxy` 不覆盖它，但终端设 `HTTPS_PROXY` 即可让 clone 走代理（实测），README 已提示 | 手动拷贝是「智能体安全使用 makara」落地的门槛；`npx skills` 已是多智能体生态的通行安装方式，仓库无需为接入改动结构；可发现性是上游规则给的契约，固定版本的 CI 检查让它像供给适配一样可回归；许可、遥测与第三方依赖的取舍显式记下，免得日后被当成遗漏 |
 | D79 | **钥匙串引导改为「面板显示后才记录」**（2026-12-22 用户验收反馈：Mac 靶机部署新构建后「提示要点始终允许」的引导没出现）：D57 的构建指纹机制在 GUI 侧拆成两步——`build_id::is_unseen_build` 只判断不写记录，启动时 `keychain_hint` 调它；新增 `keychain_hint_ack` 命令，解锁页实际挂上引导面板后调用，经 `build_id::mark_build_seen` 写回指纹（幂等）。CLI 的一步式 `is_new_build_for`（D67）不变——提示紧挨钥匙串读取打印，打印即消费 | 缺口：引导面板只在解锁页渲染，原实现却在启动检测时就写回指纹——首次打开落在初始化页（未初始化的机器、删库重装）时标记被白白消耗，之后同构建永远不再提示；2026-12-22 靶机实测即此路径（21:38 新构建首次打开为初始化页，21:54 完成初始化，解锁页再无引导）。模块本意是「提示过一次后不再打扰」，记录必须跟着显示走；拆成两步后初始化页不消耗标记，同构建的第一次解锁页仍能预告授权弹窗 |
 | D80 | **候选面板搜索框内回车不承担动作**（2026-12-22 用户反馈：获取模型后输入检索词再按回车，过滤结果随之消失——回车被绑成「添加所选」，而已选模型会自动预勾选，于是面板立刻被合并关闭；「回车究竟是搜索还是添加存在语义矛盾」）：编辑抽屉候选复选面板的搜索框内 Enter 一律无动作——过滤逐键即时生效，没有「提交搜索」这一步，添加所选只由面板底部的按钮承担。Enter 仍截断冒泡（抽屉的「INPUT 内 Enter=保存」会提前落盘并丢掉未合并的勾选，2026-10-31 审查修复的防线不变），Escape 仍不关闭抽屉。不变项：手输模型框的 Enter = 添加（占位符 `DeepSeek-V4.1, press Enter or +` 明示，语义无歧义）；CLI 的 D41 勾选式（列表内回车即提交，没有第二个提交入口） | 同一按键在同一面板内兼指「确认搜索」与「添加所选」时，用户无法预期后果；预勾选让回车几乎必然命中添加，检索动作被硬性打断且无挽回提示；按钮已是唯一且显式的提交入口，回车让位不损失任何能力 |
+| D81 | **macOS 保持未签名、未公证，「已损坏」指引统一**（2026-12-23 用户拍板不买 Apple 开发者账号；动因：用户在 Mac 上用浏览器下载 v1.4.0 的 dmg 安装，首开弹「“Makara.app”已损坏，无法打开。你应该将它移到废纸篓」，而 README 当时把「系统设置 → 隐私与安全性 → 仍要打开」排在第一顺位——那是死路）：①**成因**——CI 的 `build-macos-gui` 没有签名身份，app 只有链接器的 ad-hoc 签名，无证书链、无公证票据；浏览器下载给包内每个条目打上 `com.apple.quarantine`，Gatekeeper 启动时判定即「已损坏」并终止进程（靶机 syspolicyd 日志：`Unable to get certificates array`、-67062/-67056、`Terminating process due to Gatekeeper rejection`）。该类弹框**没有**「仍要打开」入口——设置页放行与右键「打开」只对「无法验证开发者 / Apple 无法检查」类弹框生效，那些要求存在证书链；②**唯一出路 = 去掉隔离属性**：`xattr -rd com.apple.quarantine /Applications/Makara.app`，先装进「应用程序」再执行，只做一次——updater 解包写入的文件不带隔离属性（tauri-plugin-updater 2.14.0 源码无相关处理），应用内更新不受影响；`curl` 下载不带隔离属性。命令形态统一为 `-rd`：隔离属性遍布包内全部条目，单文件同样适用，CLI 与 GUI 一个写法；③**指引落位**（用户要求「写到文档显眼的地方」）：README 安装节紧跟下载表格的 WARNING——弹框文案 + 命令；常见问题首条——弹框原文、三步操作、不在「应用程序」与 `Permission denied` 的出路、只做一次；cli-guide 安装节同步命令写法；AGENTS.md 交付提醒与 release.yml 的限制注释同步。**不采纳**：购买 Apple 开发者账号做 Developer ID 签名 + 公证（用户决定）；用自签证书换取「仍要打开」入口的折中未经实验，不写进文档 | 没有证书链时系统不给 GUI 放行入口，指引必须指向唯一有效的出路；「已损坏」文案会让用户以为安装包坏了，反复重下甚至弃用——「应用没有损坏」与命令必须放在用户第一眼看到的位置；决策落表，免得日后重复提议买账号 |
 
 ---
 
@@ -407,7 +409,7 @@ makara import <file>             # 导入（按 updated_at 新者胜）
 - CI（GitHub Actions）三平台矩阵：`ci.yml` 每次 push/PR 跑三平台 `cargo test` + `clippy` + `fmt`（2026-11-12 落地，D54；Linux 仅 core/CLI——GUI 需 webkit2gtk 系统头文件，见 D12），另有单平台 `skill` job 守 Agent Skill 可发现性（D78）；`release.yml` 发版构建带 Rust/npm 缓存。
 - Release 产物：四平台 CLI 压缩包（单 bin `makara`，各附 `.sha256`——Linux x64 / macOS aarch64 / macOS x86_64 / Windows MSVC，D40/D52）；GUI 安装包 **Windows（nsis）+ macOS（dmg，仅 Apple Silicon，D26/D54）**，各带 `.sig` 签名 + `latest.json`（`windows-x86_64` 与 `darwin-aarch64` 双平台键）。
 - 更新器产物链（D16）：CI secrets 注入签名密钥；`scripts/make-latest-json.py` 生成清单（带版本一致性断言）；macOS updater 机制件 `.app.tar.gz` 由 `createUpdaterArtifacts` 自动产出（D54）。
-- macOS：无 Apple 开发者账号，产物未签名/公证——CLI 与 GUI 首次运行均需 `xattr -d com.apple.quarantine <文件>`（curl 下载无此问题，README 指引）；应用内更新链路（验签）不受影响。
+- macOS：无 Apple 开发者账号，产物未签名/公证（D81，2026-12-23 用户拍板不买）。浏览器下载的 dmg 首开被 Gatekeeper 以「已损坏，无法打开」弹框拦截并终止进程，CLI 二进制同样被拦截，且没有「仍要打开」入口；唯一出路 `xattr -rd com.apple.quarantine <文件或 .app>`，只做一次——updater 解包写入的文件不带隔离属性，应用内更新链路（验签）不受影响；curl 下载不带隔离属性，无此问题。指引由 README 安装节的 WARNING 与常见问题首条承载。
 - 应用图标（2026-11-19 用户反馈背景银色/透明不现代）：全套 icons 由**矢量管线**生成——原 PNG 经 potrace 4x 超采样描摹为双色 SVG（蓝描边 #0077FB + 白填充双层，`ui/public/emblem.svg`，GUI 头部共用此源），rsvg-convert 渲染 2048 位图 → Pillow 合成：macOS 样式 = 纯白（#FFFFFF）圆角矩形（本体 80.4%、圆角 22.5%，Apple 视觉）+ 透明边距；Windows 样式 = 全出血纯白方底（修复 Square 贴片透明；首版珍珠白经用户拍板改纯白）；徽标居中 64%（光学右移 2.5%）。工具链：potrace + librsvg（brew，本机开发工具）；合成脚本临时不入仓库，图标产物入库。
 - 托盘图标（D70 分策略）：独立 `icons/tray-icon.png` = 透明底品牌徽标（菜单栏深浅色协调）；应用图标维持纯白打底。`main.rs` 托盘以 `include_bytes!` 内嵌该 PNG（tauri 启用 `image-png` 特性解码），不再复用 `default_window_icon`。
 - 窗口运行时图标（2026-11-20 用户反馈定稿）：`main.rs` setup 对主窗口 `set_icon` 内嵌 `icons/window-icon.png`——Windows 语义里窗口图标同时决定**标题栏 + 任务栏**，与开始菜单同源白底圆角；透明底**只留给托盘**。Windows 任务栏不做 macOS 式遮罩留边（用户截图对比 Telegram 等满幅图标拍板）：护板**满幅 96%**、圆角 **17%**（Fluent 风格）、徽标占护板 **76%**——首版沿用 macOS 的 80.4% 护板在任务栏明显偏小。`icon.ico` 同参数重新生成（桌面快捷方式/开始菜单/任务管理器同源）。

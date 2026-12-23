@@ -89,7 +89,7 @@ cargo fmt                      # 格式化（提交前运行）
      - **签名密钥在开发机 `%USERPROFILE%\.tauri\`**（三件套：`.pem` 私钥 + `.pub` + README；随仓库迁到 Windows，靶机侧是否就位待首次签名构建时确认）：构建前注入 `TAURI_SIGNING_PRIVATE_KEY=$HOME/.tauri/myapikey-updater.pem` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（口令在 README 的 `口令:` 行，提取后进环境变量、勿回显），本地即可出完整签名构建（2026-11-12 端到端验证：.sig 经 minisign-verify 权威验证通过）
      - dmg 打包的窗口装饰走 osascript 控制 Finder——首次构建会弹 macOS 自动化授权，点「好」放行（授权持久，仅首次）
      - 产物（仓库 `target/` 下）：`release/bundle/dmg/Makara_<版本>_aarch64.dmg`（人装）、`release/bundle/macos/Makara.app`（免安装）、`release/bundle/macos/Makara.app.tar.gz`（updater 机制件，签名后进 latest.json 的 `darwin-aarch64` 键）
-     - 交付提醒：无开发者签名/公证，首次打开被 Gatekeeper 拦截——到「系统设置 → 隐私与安全性」点「仍要打开」（macOS 15 起右键打开已移除），或 `xattr -d com.apple.quarantine <app>`；托盘常驻语义同 Windows，macOS 上 Cmd+Q / 菜单退出才结束进程
+     - 交付提醒：无开发者签名/公证（D81，2026-12-23 用户拍板不买 Apple 开发者账号，不再提议）——浏览器下载的 dmg 首开被 Gatekeeper 以「"Makara.app"已损坏，无法打开」弹框拦截，**没有**「仍要打开」入口；唯一出路 `xattr -rd com.apple.quarantine /Applications/Makara.app`（隔离属性遍布包内每个条目，必须 `-r`；我经 `ditto` 部署的构建不带隔离属性，所以只有用户自己下载 dmg 安装时会遇到）；托盘常驻语义同 Windows，macOS 上 Cmd+Q / 菜单退出才结束进程
 5. **交付（涉及 CLI）**：
    - `cargo build --release -p myapikey-cli` 后 `cargo install --path crates/myapikey-cli --force`，即时更新我的 `makara`
    - 交互类改动用管道喂输入冒烟（顺带覆盖非 TTY 降级路径）
