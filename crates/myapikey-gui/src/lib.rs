@@ -1743,7 +1743,8 @@ pub struct SupplyOptionsView {
     /// 凭证形态选项（`None` = 该目标无形态之分，前端不渲染该区）。
     pub styles: Option<Vec<SupplyStyleView>>,
     /// 模型交互形态（D66）：`"aliases"` = 三别名下拉（Claude）、`"main"`
-    /// = 单主模型下拉（Codex）、`null` = 不消费模型。
+    /// = 单主模型下拉（Codex）、`"catalog"` = 模型清单多选 + 默认模型（OpenCode）、
+    /// `null` = 不消费模型。
     pub model_kind: Option<String>,
     /// 本机是否检测到该工具（D67 补 GUI 缺口：目录级粗检测，未检测到时
     /// 前端提示——写入仍允许，装好即生效）。
@@ -1831,6 +1832,9 @@ pub struct SupplyRequest {
     /// 主模型（D66：Main 型目标如 Codex 消费；null 不动该键）。
     #[serde(default)]
     pub model: Option<String>,
+    /// 要写入的模型清单（D86：Catalog 型目标 OpenCode 消费，多选）。
+    #[serde(default)]
+    pub models: Vec<String>,
     /// 项目根目录（项目级范围必填；用户级忽略）。
     #[serde(default)]
     pub project_root: Option<String>,
@@ -1914,6 +1918,7 @@ fn supply_options_with_home_at(
         model_kind: t.model_kind().map(|k| match k {
             supply::ModelKind::Aliases => "aliases".to_string(),
             supply::ModelKind::Main => "main".to_string(),
+            supply::ModelKind::Catalog => "catalog".to_string(),
         }),
         detected: t.detect(home),
         warnings: t
@@ -1927,6 +1932,27 @@ fn supply_options_with_home_at(
     })
 }
 
+/// 校验 scope 是否列在目标的 [`supply::Target::supported_scopes`] 中
+/// （D83：OpenCode 没有 gitignored 的项目个人变体；不支持的范围不能静默
+/// 落到共享配置文件路径上）。
+///
+/// # Errors
+/// 目标不支持该 scope 时返回 [`Error::Usage`]。
+fn ensure_supported_scope(
+    target: &dyn supply::Target,
+    scope: supply::Scope,
+    raw: &str,
+) -> Result<()> {
+    if target.supported_scopes().iter().any(|(s, _)| *s == scope) {
+        Ok(())
+    } else {
+        Err(Error::Usage(format!(
+            "{} does not support scope '{raw}'",
+            target.display_name()
+        )))
+    }
+}
+
 /// 供给共用的执行入口：会话取记录明文 → 组装 [`supply::ApplyOptions`]
 /// → 调 core（dry_run=true 只出计划）。
 ///
@@ -1937,6 +1963,10 @@ fn supply_run(sh: &Shared, req: &SupplyRequest, dry_run: bool) -> Result<SupplyP
     let target = supply::find_target(&req.target_id)
         .ok_or_else(|| Error::Usage(format!("unknown target '{}'", req.target_id)))?;
     let scope = parse_supply_scope(&req.scope)?;
+    // 范围必须由目标声明支持（D83 起 OpenCode 无项目个人变体）：不支持的
+    // scope 不得落到 settings_path 的同路径映射上，避免把 key 写进会被提交
+    // 的项目共享配置却不触发共享警示。
+    ensure_supported_scope(target.as_ref(), scope, &req.scope)?;
 
     let mut g = enter(&sh.inner);
     let session = session_of(&mut g)?;
@@ -2005,6 +2035,7 @@ fn supply_run(sh: &Shared, req: &SupplyRequest, dry_run: bool) -> Result<SupplyP
             haiku: req.mapping.haiku.clone(),
         },
         model: req.model.clone(),
+        models: req.models.clone(),
     };
     let outcome = target.apply(record, &path, opts, dry_run)?;
 
@@ -2314,7 +2345,7 @@ mod tests {
         }
 
         // 未请求认证：只存地址，照常通过
-        let mut plain = base.clone();
+        let mut plain = base;
         plain.proxy_url = Some("http://127.0.0.1:7890".into());
         plain.proxy_username = None;
         plain.proxy_password = None;
@@ -2675,6 +2706,24 @@ mod tests {
             parsed.timestamp_millis(),
             rec.updated_at.timestamp_millis(),
             "序列化往返按毫秒粒度必须同一时刻"
+        );
+    }
+
+    /// 供给范围校验回归（D83）：OpenCode 只支持用户级与项目共享级，
+    /// `project-local` 必须被拒绝而不是映射到共享配置路径。
+    #[test]
+    fn supply_scope_must_be_supported_by_target() {
+        let opencode = myapikey_core::supply::OpenCode;
+        assert!(ensure_supported_scope(&opencode, supply::Scope::User, "user").is_ok());
+        assert!(
+            ensure_supported_scope(&opencode, supply::Scope::ProjectShared, "project-shared")
+                .is_ok()
+        );
+        let err = ensure_supported_scope(&opencode, supply::Scope::ProjectLocal, "project-local")
+            .expect_err("project-local 不受 OpenCode 支持");
+        assert!(
+            err.to_string().contains("does not support scope"),
+            "err={err}"
         );
     }
 }

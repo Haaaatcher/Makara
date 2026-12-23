@@ -38,7 +38,7 @@
 - 🔄 **GitHub secret gist 同步** —— 你自己的 secret gist 作后端（Gist API 直连，零外部依赖），按 `updated_at` 合并冲突，删除墓碑防止记录复活；不绑定远端也能纯单机使用
 - 🔑 **最小权限令牌** —— 同步令牌由你自己在 GitHub 创建，只需 `gist` 权限，碰不到你的仓库
 - 🔓 **免输密码** —— 解锁密码输入一次即记住（有效期 = 自动锁定时长，默认 10 分钟，持续使用自动续期），存于系统凭据库；`makara lock` 随时锁定
-- 🧩 **凭证直接供给 AI 工具** —— `makara use` 把记录写进 Claude Code 与 Codex CLI 的配置：计划先行、单次确认、写前备份，模型映射一并写入
+- 🧩 **凭证直接供给 AI 工具** —— `makara use` 把记录写进 Claude Code、Codex CLI 与 OpenCode CLI 的配置：计划先行、单次确认、写前备份，模型映射一并写入
 - 🩺 **key 校验** —— 按协议请求 `GET /models`，有效 / 无效 / 无法验证一目了然，失败不阻塞保存
 - 🏷️ **协议即标签** —— OpenAI（Responses）/ OpenAI Chat / Anthropic（Messages）/ Anthropic Complete / 自定义，由你手填，不做自动推断，任意三方平台与网关都能记
 - 🔎 **模糊搜索** —— 两端同一套评分（fzf 风格）：名称 / Base URL / 备注可搜，协议类型也可搜；CLI `makara search`，窗口应用逐键即时过滤
@@ -89,7 +89,7 @@ makara init          # 初始化：设置解锁密码；选同步则粘贴 Token
 makara add           # 记录一条 base_url + api_key
 makara list          # 列出全部记录，key 掩码显示
 makara key 1         # 复制完整 key 到剪贴板
-makara use 1         # 把这条凭证写进 Claude Code / Codex CLI 的配置
+makara use 1         # 把这条凭证写进 Claude Code / Codex CLI / OpenCode CLI 的配置
 makara sync          # 多设备同步
 makara check         # 校验 key 是否还有效
 ```
@@ -119,7 +119,7 @@ makara check         # 校验 key 是否还有效
 | `makara search <关键词>` | 模糊搜索：名称 / Base URL / 备注 / 协议 |
 | `makara show <目标>` | 查看单条详情，key 始终掩码；`--copy` 复制 key |
 | `makara key <目标>` | 复制完整 key 到剪贴板，key 永不打印 |
-| `makara use [目标]` | 把记录写进 AI 工具配置；`--into claude\|codex` 选工具，`--project` 写项目级配置，`--dry-run` 只看计划 |
+| `makara use [目标]` | 把记录写进 AI 工具配置；`--into claude\|codex\|opencode` 选工具，`--project` 写项目级配置（共享变体加 `--shared`），`--dry-run` 只看计划 |
 | `makara edit <目标>` | 逐字段编辑，回车保留原值 |
 | `makara delete <目标>` | 删除记录，留墓碑防复活，30 天后清除 |
 | `makara check [目标]` | 请求 `GET /models` 校验 key，无参 = 全部 |
@@ -320,6 +320,7 @@ cargo fmt                                   # 格式化
 - [x] M5 macOS 窗口应用适配（v1.2.1）：仅 Apple Silicon，dmg 安装 + 应用内更新
 - [x] M6 生态适配（v1.3.0）：`makara use` 供给 Claude Code 与 Codex CLI，模型映射
 - [x] 追加（v1.4.0）：客户端网络代理与代理认证；同步后端迁移到 secret gist + 自备 Token（D71–D75）
+- [ ] OpenCode CLI 接入（D83，适配完成，待下个版本发布）
 - [ ] Gemini CLI / 通用 `.env` 文件接入（D59 接入顺序 ③）
 
 ## 📄 许可证

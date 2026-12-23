@@ -534,12 +534,13 @@ const STRINGS: Record<string, [string, string]> = {
   // 供给（D65）：Apply 对话框。选项集合与文案来自 target（英文原样渲染，
   // D62 生态知识单源）；此处只放对话框骨架的双语文案
   applyToTool: ["Apply to tool…", "应用到工具…"],
-  applyTitle: ["Apply to Harness", "应用到 Harness"],
+  applyTitle: ["Apply to tool", "应用到工具"],
   applyTool: ["Tool", "工具"],
   applyScope: ["Scope", "生效范围"],
   applyStyle: ["Credential style", "凭证形态"],
   applyMapping: ["Model mapping", "模型映射"],
-  applyModelMain: ["Model", "模型"],
+  applyModelMain: ["Default model", "默认模型"],
+  applyModelsToWrite: ["Models to include", "要写入的模型"],
   applyLeaveUntouched: ["Keep unchanged", "保持现状"],
   applyScopeUser: ["User config (recommended)", "用户级（推荐）"],
   applyScopeUserDesc: ["All projects on this machine", "本机所有项目生效"],
@@ -547,7 +548,7 @@ const STRINGS: Record<string, [string, string]> = {
   applyScopeLocalDesc: ["This project only, never committed to git", "仅本项目生效，不提交 git"],
   applyScopeShared: ["Project config (shared)", "项目级（共享）"],
   applyScopeSharedDesc: [
-    "This project only, committed to git, the key enters the repo history",
+    "This project only. Committed to git, so the key enters the repo history",
     "仅本项目生效，key 会随 git 提交进仓库历史",
   ],
   applyStyleAuth: ["AUTH_TOKEN (recommended)", "AUTH_TOKEN（推荐）"],
@@ -563,43 +564,58 @@ const STRINGS: Record<string, [string, string]> = {
   applyAliasOpus: ["opus", "opus 别名"],
   applyAliasSonnet: ["sonnet", "sonnet 别名"],
   applyAliasHaiku: ["haiku", "haiku 别名"],
-  applyKeepMainDesc: ["Codex falls back to its built-in default", "未设置时 Codex 用内置默认模型"],
+  applyKeepMainDesc: [
+    "The current default stays unchanged",
+    "现有默认模型保持不变",
+  ],
   applyNoModels: [
-    "No models on this record — add models via edit, or skip mapping.",
-    "这条记录还没有模型。先在编辑里补模型，或跳过映射。",
+    "No models on this record. Use Edit record to add models, or skip the mapping.",
+    "这条记录还没有模型。先编辑记录补模型，或跳过映射。",
+  ],
+  applyNoModelsCatalog: [
+    "No models on this record. Use Edit record to add models first.",
+    "这条记录还没有模型。先编辑记录补模型。",
   ],
   applyNotDetectedShort: ["not detected", "未检测到"],
   applyFitAnyway: ["Apply anyway", "仍要应用"],
   warnCodexChatgptLogin: [
-    "ChatGPT login detected — it takes precedence over the gateway configured by Makara. Run `codex logout` to use the gateway.",
+    "ChatGPT login detected. It takes precedence over the gateway configured by Makara. Run `codex logout` to use the gateway.",
     "检测到 ChatGPT 账号登录，会优先于 Makara 配置的网关。要改用网关，先执行 codex logout。",
   ],
   fitClaudeOpenAiFamily: [
-    "Claude Code speaks the Anthropic API; this record is OpenAI-family.",
-    "Claude Code 使用 Anthropic API；这条记录是 OpenAI 系。",
+    "This record is OpenAI-family. Claude Code speaks the Anthropic API.",
+    "这条记录是 OpenAI 系。Claude Code 使用 Anthropic API。",
   ],
   fitClaudeLegacy: [
-    "Legacy Anthropic protocol — confirm the endpoint works with Claude Code.",
+    "Legacy Anthropic protocol. Confirm the endpoint works with Claude Code.",
     "旧版 Anthropic 协议。请确认端点在 Claude Code 下可用。",
   ],
   fitClaudeCustom: [
-    "Custom protocol label — confirm the endpoint serves the Anthropic API.",
+    "Custom protocol label. Confirm the endpoint serves the Anthropic API.",
     "自定义协议标签。请确认端点提供 Anthropic API。",
   ],
   fitCodexChatRemoved: [
-    'Codex removed the chat API; this record is labeled OpenAI Chat — relabel it as "openai" if the endpoint serves Responses.',
-    "Codex 只支持 Responses API（chat 已移除）；这条记录是 OpenAI Chat 标签。要改用网关，请把协议改回 openai。",
+    'This record is labeled OpenAI Chat. Codex no longer supports chat; relabel it as "openai" if the endpoint serves Responses.',
+    "这条记录标为 OpenAI Chat。Codex 已不再支持 chat，只接受 Responses API；端点若提供 Responses，请把协议标签改为 openai。",
   ],
   fitCodexAnthropicFamily: [
-    "Codex speaks the OpenAI API; this record is Anthropic-family.",
-    "Codex 使用 OpenAI API；这条记录是 Anthropic 系。",
+    "This record is Anthropic-family. Codex speaks the OpenAI API.",
+    "这条记录是 Anthropic 系。Codex 使用 OpenAI API。",
   ],
   fitCodexCustom: [
-    "Custom protocol label — the provider will be written for the Responses API.",
+    "Custom protocol label. The provider will be written for the Responses API.",
     "自定义协议标签。将按 Responses API 写入。",
   ],
+  fitOpencodeAnthropicLegacy: [
+    "This record uses legacy Anthropic Text Completions. OpenCode has no runtime for it; relabel the record if the endpoint serves the Messages API.",
+    "这条记录使用旧版 Anthropic Text Completions。OpenCode 不支持该协议；端点若提供 Messages API，请修改协议标签。",
+  ],
+  fitOpencodeCustom: [
+    "Custom protocol label. OpenCode needs a concrete protocol; relabel the record as openai, openai-chat, or anthropic.",
+    "自定义协议标签。OpenCode 需要明确的协议类型；请把记录标签改为 openai、openai-chat 或 anthropic。",
+  ],
   applyNotDetected: [
-    "Not detected on this machine — applying still works; it takes effect once the tool is installed.",
+    "Not detected on this machine. Applying still works; the config takes effect once the tool is installed.",
     "本机未检测到该工具。仍可写入，安装后即生效。",
   ],
   // 保存推送反馈（D67 修复：推送结果如实呈现）
@@ -620,7 +636,7 @@ const STRINGS: Record<string, [string, string]> = {
   applyChooseFolder: ["Choose folder…", "选择文件夹…"],
   applyPickFolder: ["Pick a folder for the project config", "为项目级配置选择文件夹"],
   applySharedWarn: [
-    "Shared config is committed to git — the key enters the repo history.",
+    "Shared config is committed to git. The key enters the repo history.",
     "共享配置会随 git 提交，key 会进仓库历史。",
   ],
   applyBtn: ["Apply", "应用"],
@@ -651,7 +667,7 @@ const STRINGS: Record<string, [string, string]> = {
   notesLabel: ["Notes (optional)", "备注（可选）"],
   pickSearch: ["Filter models…", "过滤模型…"],
   pickAll: ["Select all", "全选"],
-  pickNone: ["Clear", "清空"],
+  pickNone: ["Clear all", "清空"],
   pickAdd: ["Add {0} selected", "添加所选 {0} 个"],
   // 占位符即提示：示例值直接写，不加 e.g. / 如（2026-12-19 定调）
   modelsHint: ["DeepSeek-V4.1, press Enter or +", "DeepSeek-V4.1，回车或 + 添加"],
@@ -2307,7 +2323,7 @@ interface SupplyStyleOpt {
 interface SupplyOptions {
   scopes: SupplyScopeOpt[];
   styles: SupplyStyleOpt[] | null;
-  model_kind: "aliases" | "main" | null;
+  model_kind: "aliases" | "main" | "catalog" | null;
   detected: boolean;
   warnings: Array<{ key: string; message: string }>;
 }
@@ -2330,6 +2346,9 @@ interface SupplyPlan {
  * 计划预览 = CLI dry-run 同源，Apply 点击即确认（单次确认语义）。
  * 模型映射为纯逐别名（D65）：三个下拉各映射一个别名，可保持原状；
  * 记录无模型时该区显示提示且映射保持为空。
+ *
+ * 切换工具只原地重建工具下方的选项区（拉取失败也在原位提示），
+ * 遮罩与抽屉外壳保留——不重播入场动画、不闪一下消失。
  */
 async function openApplyDialog(
   record: RecordView,
@@ -2348,14 +2367,15 @@ async function openApplyDialog(
   if (targets.length === 0) return;
 
   // 请求状态（计划预览与 Apply 共用同一份；与后端 SupplyRequest 对齐）。
-  // target 决定 scope/形态/模型的选项集（D66），切换工具 = 以新 target
-  // 重建整个对话框（选项集合是 target 专属知识，不能跨工具复用）
+  // target 决定 scope/形态/模型的选项集（D66）；切换工具时重置这些字段
+  // 并重新拉取选项（选项集合是 target 专属知识，不能跨工具复用）
   const req: {
     targetId: string;
     scope: string;
     apiKeyStyle: boolean;
     mapping: { opus: string | null; sonnet: string | null; haiku: string | null };
     model: string | null;
+    models: string[];
     projectRoot: string | null;
   } = {
     targetId: initialTargetId ?? (targets.find((x) => x.detected)?.id ?? targets[0].id),
@@ -2363,26 +2383,59 @@ async function openApplyDialog(
     apiKeyStyle: false,
     mapping: { opus: null, sonnet: null, haiku: null },
     model: null,
+    models: [],
     projectRoot: null,
   };
+  const resetTargetState = (): void => {
+    req.scope = "user";
+    req.apiKeyStyle = false;
+    req.mapping = { opus: null, sonnet: null, haiku: null };
+    req.model = null;
+    req.models = [];
+    req.projectRoot = null;
+  };
+
+  // 初始工具的选项先取到再挂载对话框（失败时不打开）；打开后遮罩与
+  // 抽屉是同一份外壳，切换工具只在原位重建其下区域
+  let initialOptions: SupplyOptions;
+  try {
+    initialOptions = await invoke<SupplyOptions>("supply_target_options", {
+      targetId: req.targetId,
+    });
+  } catch (e) {
+    toast(syncUserError(String(e)), false);
+    return;
+  }
 
   const overlay = el("div", "overlay");
   const drawer = el("div", "drawer");
   drawer.append(el("h2", "", t("applyTitle")));
 
-  // 范围 / 形态：选项与默认值来自 target（D62，首项即默认）——先取数，
-  // 工具区与后续各区的渲染都依赖它
-  let options: SupplyOptions;
-  try {
-    options = await invoke<SupplyOptions>("supply_target_options", { targetId: req.targetId });
-  } catch (e) {
-    overlay.remove();
-    toast(syncUserError(String(e)), false);
-    return;
+  let fitOk = false;
+  let catalogReady = true;
+  let requestSeq = 0;
+  let dynamicNodes: HTMLElement[] = [];
+
+  const actions = el("div", "drawer-actions");
+  const cancel = el("button", "btn", t("cancel"));
+  const apply = el("button", "btn btn-primary", t("applyBtn"));
+  apply.disabled = true;
+  // 应用门控（D68 + D69）：目标未检测或协议判定未通过时禁用
+  function syncApplyGate(): void {
+    const detected = targets.find((x) => x.id === req.targetId)?.detected ?? false;
+    apply.disabled = !detected || !fitOk || !catalogReady;
+  }
+  function clearDynamic(): void {
+    for (const n of dynamicNodes) n.remove();
+    dynamicNodes = [];
+  }
+  function addDynamic(node: HTMLElement): void {
+    drawer.insertBefore(node, actions);
+    dynamicNodes.push(node);
   }
 
   // 工具（D68 检测前置）：全部目标都显示，未检测的标注并禁用（不可选）；
-  // 默认选第一个已检测目标；切换 = 重建对话框拉取该 target 的选项集
+  // 默认选第一个已检测目标；切换 = 原地刷新下方选项
   drawer.append(el("div", "field-label", t("applyTool")));
   const tool = makeSelect(
     targets.map((x) => ({
@@ -2390,218 +2443,20 @@ async function openApplyDialog(
       label: x.detected ? x.name : `${x.name} · ${t("applyNotDetectedShort")}`,
       disabled: !x.detected,
     })),
-    // 初始 = 重建时传入的工具（D66 切换工具重建），否则默认第一个已检测目标
     req.targetId,
     () => {
-      overlay.remove();
-      void openApplyDialog(record, onDone, tool.value);
+      void switchTarget(tool.value);
     },
   );
   req.targetId = tool.value;
   drawer.append(tool.root);
-  // 未检测到工具（D67 补 GUI 缺口）：软提示——写入仍允许，装好即生效
-  if (!options.detected) {
-    drawer.append(el("p", "muted", t("applyNotDetected")));
-  }
-  // target 配置面警示（D70：如 Codex 的 ChatGPT 登录态压过网关认证）
-  for (const w of options.warnings) {
-    const box = el("p", "warn-box", `⚠ ${STRINGS[w.key] ? t(w.key) : w.message}`);
-    box.style.display = "block";
-    drawer.append(box);
-  }
+  actions.append(cancel, apply);
+  drawer.append(actions);
 
-  // 协议族门控（D59/D69）：fit 三态——no 禁用 Apply；confirm 出警告 +
-  // 勾选确认；yes 直行。判定随工具切换由重建自然刷新
-  // 协议族门控（D59/D69）：fit 三态——no 禁用 Apply；confirm 出警告 +
-  // 勾选确认；yes 直行。判定随工具切换由重建自然刷新。
-  // 默认隐藏（空段落也占位——D70 布局整改），有内容才显示
-  const fitWrap = el("p", "warn-box");
-  fitWrap.style.display = "none";
-  const fitBox = el("label", "muted");
-  const fitCheck = el("input");
-  fitCheck.type = "checkbox";
-  const fitText = el("span", "", t("applyFitAnyway"));
-  fitBox.append(fitCheck, fitText);
-  fitBox.style.display = "none";
-  drawer.append(fitWrap);
-  drawer.append(fitBox);
-
-  req.scope = options.scopes[0]?.scope ?? "user";
-
-  // 范围菜单：目标只有一个范围（如 Codex 无项目级配置）时直接默认，不出菜单。
-  // 选项 = 标题 + 灰色小字描述（D70），文案按 Scope 枚举走双语字典，
-  // 未知枚举回退 core 提供的英文
-  const scopeText = (id: string): { label: string; desc: string } => {
-    const key = { user: "applyScopeUser", "project-local": "applyScopeLocal", "project-shared": "applyScopeShared" }[
-      id
-    ];
-    return { label: t(key ?? "applyScopeUser"), desc: t(`${key}Desc`) };
-  };
-  if (options.scopes.length > 1) {
-    drawer.append(el("div", "field-label", t("applyScope")));
-    const scope = makeSelect(
-      options.scopes.map((s) => {
-        const { label, desc } = scopeText(s.scope);
-        return { value: s.scope, label, desc, };
-      }),
-      req.scope,
-      () => {
-        req.scope = scope.value;
-        syncScopeUI();
-      },
-    );
-    drawer.append(scope.root);
-  }
-
-  // 项目级范围需要项目根目录：文件夹选择器（GUI 无 cwd，D65）
-  const folderRow = el("div", "field-row");
-  const folderBtn = el("button", "btn btn-small", t("applyChooseFolder"));
-  folderBtn.type = "button";
-  const folderLabel = el("span", "muted");
-  folderBtn.addEventListener("click", async () => {
-    const dir = await openFolderDialog({
-      title: t("applyPickFolder"),
-      fallback: "/tmp/mock-project",
-    });
-    if (!dir) return;
-    req.projectRoot = dir;
-    folderLabel.textContent = dir;
+  cancel.addEventListener("click", () => {
+    requestSeq += 1;
+    overlay.remove();
   });
-  folderRow.append(folderBtn, folderLabel);
-  folderRow.style.display = "none";
-  drawer.append(folderRow);
-
-  // 形态（target 无形态之分时整区隐藏）；文案按形态枚举走双语字典
-  if (options.styles && options.styles.length > 0) {
-    req.apiKeyStyle = options.styles[0].api_key_style;
-    drawer.append(el("div", "field-label", t("applyStyle")));
-    const style = makeSelect(
-      options.styles.map((s) => ({
-        value: String(s.api_key_style),
-        label: s.api_key_style ? t("applyStyleApi") : t("applyStyleAuth"),
-        desc: s.api_key_style ? t("applyStyleApiDesc") : t("applyStyleAuthDesc"),
-      })),
-      String(req.apiKeyStyle),
-      () => {
-        req.apiKeyStyle = style.value === "true";
-      },
-    );
-    drawer.append(style.root);
-  }
-
-  // 模型区（D65/D66/D69 目标驱动）：aliases = 三别名下拉，逐个别名标注
-  // （标题 + 灰色小字描述，D70）；main = 单主模型下拉；无模型时只出提示
-  if (options.model_kind !== null) {
-    if (options.model_kind === "aliases") {
-      drawer.append(el("div", "field-label", t("applyMapping")));
-    } else {
-      drawer.append(el("div", "field-label", t("applyModelMain")));
-    }
-    if (record.models.length === 0) {
-      drawer.append(el("p", "muted", t("applyNoModels")));
-    } else if (options.model_kind === "aliases") {
-      const untouched = "__untouched__";
-      const aliasTitles: Record<string, string> = {
-        opus: t("applyAliasOpus"),
-        sonnet: t("applyAliasSonnet"),
-        haiku: t("applyAliasHaiku"),
-      };
-      for (const role of ["opus", "sonnet", "haiku"] as const) {
-        drawer.append(el("div", "field-label", aliasTitles[role]));
-        const labels = [
-          ...record.models.map((m) => ({ value: m, label: m })),
-          { value: untouched, label: t("applyLeaveUntouched") },
-        ];
-        const sel = makeSelect(labels, untouched, () => {
-          const v = sel.value;
-          req.mapping[role] = v === untouched ? null : v;
-        });
-        drawer.append(sel.root);
-      }
-    } else {
-      // main：单主模型（Codex 顶层 model 键）
-      const untouched = "__untouched__";
-      const labels = [
-        ...record.models.map((m) => ({ value: m, label: m })),
-        {
-          value: untouched,
-          label: t("applyLeaveUntouched"),
-          desc: t("applyKeepMainDesc"),
-        },
-      ];
-      const sel = makeSelect(labels, untouched, () => {
-        const v = sel.value;
-        req.model = v === untouched ? null : v;
-      });
-      drawer.append(sel.root);
-    }
-  }
-
-  // shared 后果可见（D59：写会进 git 的文件必须显式且有警示）
-  const sharedWarn = el("p", "warn-box", t("applySharedWarn"));
-  sharedWarn.style.display = "none";
-  drawer.append(sharedWarn);
-
-  function syncScopeUI(): void {
-    folderRow.style.display = req.scope === "user" ? "none" : "";
-    sharedWarn.style.display = req.scope === "project-shared" ? "block" : "none";
-  }
-
-  syncScopeUI();
-  // 协议适配判定（D69）：no → Apply 禁用并显示原因；confirm → 勾选放行
-  let fitOk = false;
-  async function loadFit(): Promise<void> {
-    try {
-      const f = await invoke<{
-        verdict: string;
-        reason_key: string | null;
-        reason: string | null;
-      }>("supply_fit", {
-        recordId: record.id,
-        targetId: req.targetId,
-      });
-      const reasonText =
-        (f.reason_key && STRINGS[f.reason_key] ? t(f.reason_key) : f.reason) ??
-        "protocol mismatch";
-      if (f.verdict === "no") {
-        fitWrap.textContent = `⚠ ${reasonText}`;
-        fitWrap.style.display = "block";
-        fitBox.style.display = "none";
-        fitOk = false;
-      } else if (f.verdict === "confirm") {
-        fitWrap.textContent = `⚠ ${reasonText}`;
-        fitWrap.style.display = "block";
-        fitCheck.checked = false;
-        fitBox.style.display = "";
-        fitOk = false;
-      } else {
-        fitWrap.textContent = "";
-        fitWrap.style.display = "none";
-        fitBox.style.display = "none";
-        fitOk = true;
-      }
-    } catch (e) {
-      fitWrap.textContent = String(e);
-      fitWrap.style.display = "";
-      fitOk = false;
-    }
-    syncApplyGate();
-  }
-  fitCheck.addEventListener("change", () => {
-    fitOk = fitCheck.checked;
-    syncApplyGate();
-  });
-  void loadFit();
-
-  const actions = el("div", "drawer-actions");
-  const cancel = el("button", "btn", t("cancel"));
-  const apply = el("button", "btn btn-primary", t("applyBtn"));
-  // 应用门控（D68 + D69）：目标未检测或协议判定未通过时禁用
-  function syncApplyGate(): void {
-    const detected = targets.find((x) => x.id === req.targetId)?.detected ?? false;
-    apply.disabled = !detected || !fitOk;
-  }
-  cancel.addEventListener("click", () => overlay.remove());
   apply.addEventListener("click", () =>
     void withBusy(apply, t("applying"), async () => {
       try {
@@ -2613,10 +2468,12 @@ async function openApplyDialog(
             api_key_style: req.apiKeyStyle,
             mapping: req.mapping,
             model: req.model,
+            models: req.models,
             project_root: req.projectRoot,
           },
         });
         toast(t("applied", plan.path));
+        requestSeq += 1;
         overlay.remove();
         await onDone();
       } catch (e) {
@@ -2624,8 +2481,318 @@ async function openApplyDialog(
       }
     }),
   );
-  actions.append(cancel, apply);
-  drawer.append(actions);
+
+  // 渲染一个目标的全部选项区（范围/形态/模型/协议门控），原地更新
+  function renderTargetOptions(options: SupplyOptions, seq: number): void {
+    clearDynamic();
+    fitOk = false;
+    catalogReady = true;
+    req.scope = options.scopes[0]?.scope ?? "user";
+    req.apiKeyStyle = options.styles?.[0]?.api_key_style ?? false;
+
+    // 未检测到工具（D67 补 GUI 缺口）：软提示——写入仍允许，装好即生效
+    if (!options.detected) {
+      addDynamic(el("p", "muted", t("applyNotDetected")));
+    }
+    // target 配置面警示（D70：如 Codex 的 ChatGPT 登录态压过网关认证）
+    for (const w of options.warnings) {
+      const box = el("p", "warn-box", `⚠ ${STRINGS[w.key] ? t(w.key) : w.message}`);
+      box.style.display = "block";
+      addDynamic(box);
+    }
+
+    // 协议族门控（D59/D69）：fit 三态——no 禁用 Apply；confirm 出警告 +
+    // 勾选确认；yes 直行。判定随工具切换原地刷新。
+    // 默认隐藏（空段落也占位——D70 布局整改），有内容才显示
+    const fitWrap = el("p", "warn-box");
+    fitWrap.style.display = "none";
+    const fitBox = el("label", "muted");
+    const fitCheck = el("input");
+    fitCheck.type = "checkbox";
+    const fitText = el("span", "", t("applyFitAnyway"));
+    fitBox.append(fitCheck, fitText);
+    fitBox.style.display = "none";
+    addDynamic(fitWrap);
+    addDynamic(fitBox);
+    fitCheck.addEventListener("change", () => {
+      if (seq !== requestSeq) return;
+      fitOk = fitCheck.checked;
+      syncApplyGate();
+    });
+
+    // 范围菜单：目标只有一个范围（如 Codex 无项目级配置）时直接默认，不出菜单。
+    // 选项 = 标题 + 灰色小字描述（D67），文案按 Scope 枚举走双语字典，
+    // 未知枚举回退 core 提供的英文
+    const scopeText = (id: string): { label: string; desc: string } => {
+      const key = {
+        user: "applyScopeUser",
+        "project-local": "applyScopeLocal",
+        "project-shared": "applyScopeShared",
+      }[id];
+      return { label: t(key ?? "applyScopeUser"), desc: t(`${key}Desc`) };
+    };
+    let syncScopeUI = (): void => {};
+    if (options.scopes.length > 1) {
+      addDynamic(el("div", "field-label", t("applyScope")));
+      const scope = makeSelect(
+        options.scopes.map((s) => {
+          const { label, desc } = scopeText(s.scope);
+          return { value: s.scope, label, desc };
+        }),
+        req.scope,
+        () => {
+          req.scope = scope.value;
+          syncScopeUI();
+        },
+      );
+      addDynamic(scope.root);
+    }
+
+    // 项目级范围需要项目根目录：文件夹选择器（GUI 无 cwd，D65）
+    const folderRow = el("div", "field-row");
+    const folderBtn = el("button", "btn btn-small", t("applyChooseFolder"));
+    folderBtn.type = "button";
+    const folderLabel = el("span", "muted");
+    folderBtn.addEventListener("click", async () => {
+      const dir = await openFolderDialog({
+        title: t("applyPickFolder"),
+        fallback: "/tmp/mock-project",
+      });
+      if (!dir) return;
+      // 对话框打开期间可能已切换工具：过期回调不得污染新目标的请求状态
+      if (seq !== requestSeq) return;
+      req.projectRoot = dir;
+      folderLabel.textContent = dir;
+    });
+    folderRow.append(folderBtn, folderLabel);
+    folderRow.style.display = "none";
+    addDynamic(folderRow);
+
+    // 形态（target 无形态之分时整区隐藏）；文案按形态枚举走双语字典
+    if (options.styles && options.styles.length > 0) {
+      addDynamic(el("div", "field-label", t("applyStyle")));
+      const style = makeSelect(
+        options.styles.map((s) => ({
+          value: String(s.api_key_style),
+          label: s.api_key_style ? t("applyStyleApi") : t("applyStyleAuth"),
+          desc: s.api_key_style ? t("applyStyleApiDesc") : t("applyStyleAuthDesc"),
+        })),
+        String(req.apiKeyStyle),
+        () => {
+          req.apiKeyStyle = style.value === "true";
+        },
+      );
+      addDynamic(style.root);
+    }
+
+    // 模型区（D65/D66/D69/D86 目标驱动）：aliases = 三别名下拉；main = 单主模型
+    // 下拉；catalog = 模型清单多选（写入哪些模型）+ 默认模型（从选中集合挑）
+    if (options.model_kind === "catalog") {
+      catalogReady = false;
+      let setAllModels: ((checked: boolean) => void) | null = null;
+      const writeHead = el("div", "apply-model-head");
+      writeHead.append(el("div", "field-label", t("applyModelsToWrite")));
+      if (record.models.length > 0) {
+        const pickTools = el("div", "field-row");
+        const pickAllBtn = el("button", "btn btn-small", t("pickAll"));
+        pickAllBtn.type = "button";
+        pickAllBtn.addEventListener("click", () => setAllModels?.(true));
+        const pickNoneBtn = el("button", "btn btn-small", t("pickNone"));
+        pickNoneBtn.type = "button";
+        pickNoneBtn.addEventListener("click", () => setAllModels?.(false));
+        pickTools.append(pickAllBtn, pickNoneBtn);
+        writeHead.append(pickTools);
+      }
+      addDynamic(writeHead);
+      if (record.models.length === 0) {
+        addDynamic(el("p", "muted", t("applyNoModelsCatalog")));
+      } else {
+        const selected = new Set<string>();
+        const modelList = el("div", "pick-list apply-model-list");
+        const defaultWrap = el("div");
+        function syncDefaultModel(): void {
+          const picked = record.models.filter((m) => selected.has(m));
+          if (req.model && !picked.includes(req.model)) req.model = null;
+          const untouched = "__untouched__";
+          const labels = [
+            ...picked.map((m) => ({ value: m, label: m })),
+            {
+              value: untouched,
+              label: t("applyLeaveUntouched"),
+              desc: t("applyKeepMainDesc"),
+            },
+          ];
+          const sel = makeSelect(labels, req.model ?? untouched, () => {
+            req.model = sel.value === untouched ? null : sel.value;
+          });
+          defaultWrap.replaceChildren(sel.root);
+        }
+        function renderModelRows(): void {
+          modelList.replaceChildren();
+          for (const m of record.models) {
+            const row = el("label", selected.has(m) ? "pick-item picked" : "pick-item");
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = selected.has(m);
+            cb.addEventListener("change", () => {
+              if (cb.checked) selected.add(m);
+              else selected.delete(m);
+              row.classList.toggle("picked", cb.checked);
+              req.models = record.models.filter((x) => selected.has(x));
+              catalogReady = req.models.length > 0;
+              syncDefaultModel();
+              syncApplyGate();
+            });
+            row.append(cb, el("code", "mono", m));
+            modelList.append(row);
+          }
+        }
+        setAllModels = (checked: boolean): void => {
+          selected.clear();
+          if (checked) {
+            for (const m of record.models) selected.add(m);
+          }
+          req.models = record.models.filter((x) => selected.has(x));
+          catalogReady = req.models.length > 0;
+          renderModelRows();
+          syncDefaultModel();
+          syncApplyGate();
+        };
+        renderModelRows();
+        syncDefaultModel();
+        addDynamic(modelList);
+        addDynamic(el("div", "field-label", t("applyModelMain")));
+        addDynamic(defaultWrap);
+      }
+    } else if (options.model_kind !== null) {
+      if (options.model_kind === "aliases") {
+        addDynamic(el("div", "field-label", t("applyMapping")));
+      } else {
+        addDynamic(el("div", "field-label", t("applyModelMain")));
+      }
+      if (record.models.length === 0) {
+        addDynamic(el("p", "muted", t("applyNoModels")));
+      } else if (options.model_kind === "aliases") {
+        const untouched = "__untouched__";
+        const aliasTitles: Record<string, string> = {
+          opus: t("applyAliasOpus"),
+          sonnet: t("applyAliasSonnet"),
+          haiku: t("applyAliasHaiku"),
+        };
+        for (const role of ["opus", "sonnet", "haiku"] as const) {
+          addDynamic(el("div", "field-label", aliasTitles[role]));
+          const labels = [
+            ...record.models.map((m) => ({ value: m, label: m })),
+            { value: untouched, label: t("applyLeaveUntouched") },
+          ];
+          const sel = makeSelect(labels, untouched, () => {
+            const v = sel.value;
+            req.mapping[role] = v === untouched ? null : v;
+          });
+          addDynamic(sel.root);
+        }
+      } else {
+        // main：单主模型（Codex 顶层 model 键）
+        const untouched = "__untouched__";
+        const labels = [
+          ...record.models.map((m) => ({ value: m, label: m })),
+          {
+            value: untouched,
+            label: t("applyLeaveUntouched"),
+            desc: t("applyKeepMainDesc"),
+          },
+        ];
+        const sel = makeSelect(labels, untouched, () => {
+          const v = sel.value;
+          req.model = v === untouched ? null : v;
+        });
+        addDynamic(sel.root);
+      }
+    }
+
+    // shared 后果可见（D59：写会进 git 的文件必须显式且有警示）
+    const sharedWarn = el("p", "warn-box", t("applySharedWarn"));
+    sharedWarn.style.display = "none";
+    addDynamic(sharedWarn);
+
+    syncScopeUI = (): void => {
+      folderRow.style.display = req.scope === "user" ? "none" : "";
+      sharedWarn.style.display = req.scope === "project-shared" ? "block" : "none";
+    };
+    syncScopeUI();
+    syncApplyGate();
+
+    // 协议适配判定（D69）：no → Apply 禁用并显示原因；confirm → 勾选放行
+    const reasonText = (f: { reason_key: string | null; reason: string | null }): string =>
+      (f.reason_key && STRINGS[f.reason_key] ? t(f.reason_key) : f.reason) ??
+      "protocol mismatch";
+    void (async () => {
+      try {
+        const f = await invoke<{
+          verdict: string;
+          reason_key: string | null;
+          reason: string | null;
+        }>("supply_fit", {
+          recordId: record.id,
+          targetId: req.targetId,
+        });
+        if (seq !== requestSeq) return;
+        if (f.verdict === "no") {
+          fitWrap.textContent = `⚠ ${reasonText(f)}`;
+          fitWrap.style.display = "block";
+          fitBox.style.display = "none";
+          fitOk = false;
+        } else if (f.verdict === "confirm") {
+          fitWrap.textContent = `⚠ ${reasonText(f)}`;
+          fitWrap.style.display = "block";
+          fitCheck.checked = false;
+          fitBox.style.display = "";
+          fitOk = false;
+        } else {
+          fitWrap.textContent = "";
+          fitWrap.style.display = "none";
+          fitBox.style.display = "none";
+          fitOk = true;
+        }
+      } catch (e) {
+        if (seq !== requestSeq) return;
+        fitWrap.textContent = String(e);
+        fitWrap.style.display = "";
+        fitOk = false;
+      }
+      syncApplyGate();
+    })();
+  }
+
+  // 切换工具：保留抽屉外壳，原地替换选项区并重置跨工具状态
+  async function switchTarget(targetId: string): Promise<void> {
+    if (targetId === req.targetId) return;
+    req.targetId = targetId;
+    resetTargetState();
+    fitOk = false;
+    catalogReady = true;
+    const seq = ++requestSeq;
+    // 立即清掉旧目标的选项区：等待新选项期间旧控件不可再点击/改写已重置的状态
+    clearDynamic();
+    syncApplyGate();
+    try {
+      const options = await invoke<SupplyOptions>("supply_target_options", { targetId });
+      if (seq !== requestSeq) return;
+      renderTargetOptions(options, seq);
+    } catch (e) {
+      if (seq !== requestSeq) return;
+      clearDynamic();
+      const box = el("p", "warn-box", `⚠ ${syncUserError(String(e))}`);
+      box.style.display = "block";
+      addDynamic(box);
+      fitOk = false;
+      syncApplyGate();
+      toast(syncUserError(String(e)), false);
+    }
+  }
+
+  // 初始渲染：挂载后入场动画只播一次
+  renderTargetOptions(initialOptions, requestSeq);
   overlay.append(drawer);
   document.body.append(overlay);
 }

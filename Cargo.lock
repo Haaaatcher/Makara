@@ -2367,6 +2367,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "jsonptr"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2617,6 +2626,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "fd-lock",
+ "jsonc-parser",
  "keyring",
  "percent-encoding",
  "rand 0.8.8",

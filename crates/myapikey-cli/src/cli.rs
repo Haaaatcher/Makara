@@ -116,24 +116,26 @@ pub enum Command {
         target: String,
     },
 
-    /// 把一条记录的凭证写入 AI 工具的配置文件（D59 生态适配，当前支持 Claude Code）。
+    /// 把一条记录的凭证写入 AI 工具的配置文件（D59 生态适配：Claude Code / Codex CLI / OpenCode CLI）。
     // 文档注释保持单段：多段会被 clap 提升为 long_about（中文压过显式
     // 英文 about，违背语言分层）；行为细节见 commands::use_target 的函数注释
-    /// 把一条记录的凭证写入 AI 工具的配置文件（D59 生态适配）。
     #[command(
-        about = "Apply a record's credentials to an AI tool's config (currently Claude Code). The plan is shown first; the key lands in the config file, never on screen"
+        about = "Apply a record's credentials to an AI tool's config (Claude Code, Codex CLI, OpenCode CLI). The plan is shown first; the key lands in the config file, never on screen"
     )]
     Use {
         /// 记录的 id（前缀即可）或名称；缺省在终端里交互选择。
         #[arg(help = "Record id, prefix ok, or name; omit in a terminal to pick interactively")]
         target: Option<String>,
-        /// 目标生态 id（缺省 = 唯一已接入目标）。
-        #[arg(long, help = "Target ecosystem id; omit to use the only supported one")]
-        into: Option<String>,
-        /// 项目级配置（默认 gitignore 的个人变体）。
+        /// 目标生态 id（claude / codex / opencode；缺省在终端里交互选择）。
         #[arg(
             long,
-            help = "Write the project-level config (default: the gitignored personal variant)"
+            help = "Target ecosystem id (claude, codex, opencode); omit to pick in a terminal"
+        )]
+        into: Option<String>,
+        /// 项目级配置（Claude 为 gitignore 的个人变体；OpenCode 需配合 --shared）。
+        #[arg(
+            long,
+            help = "Write the project-level config (Claude: gitignored personal variant; OpenCode: requires --shared)"
         )]
         project: bool,
         /// 项目级共享变体（通常会被提交进 git，需 --project）。
@@ -142,31 +144,38 @@ pub enum Command {
             help = "Use the project variant that is usually committed to git; requires --project"
         )]
         shared: bool,
-        /// ANTHROPIC_API_KEY 形态（默认 ANTHROPIC_AUTH_TOKEN）。
+        /// Claude Code：ANTHROPIC_API_KEY 形态（默认 ANTHROPIC_AUTH_TOKEN）。
         #[arg(
             long,
-            help = "Use ANTHROPIC_API_KEY (x-api-key) instead of the default ANTHROPIC_AUTH_TOKEN (Bearer)"
+            help = "Claude Code only: use ANTHROPIC_API_KEY (x-api-key) instead of the default ANTHROPIC_AUTH_TOKEN (Bearer)"
         )]
         api_key: bool,
-        /// 主模型（D66：Main 型目标如 Codex；Claude 等逐别名目标不支持）。
+        /// 主模型 / 默认模型（D66/D86：Main / Catalog 型目标，如 Codex / OpenCode；Claude 等逐别名目标不支持）。
         #[arg(
             long,
             conflicts_with_all = ["model_map", "no_model"],
-            help = "Main model id (for targets with a single model key, e.g. Codex); per-alias targets require --model-map instead"
+            help = "Default model id (for targets with a single model key or OpenCode); per-alias targets require --model-map instead"
         )]
         model: Option<String>,
+        /// 写入目标的模型清单（D86：OpenCode；逗号分隔；缺省在终端里交互勾选）。
+        #[arg(
+            long,
+            conflicts_with_all = ["model_map"],
+            help = "Models to write to the target's model list, comma-separated (OpenCode); omit in a terminal to pick interactively"
+        )]
+        models: Option<String>,
         /// 按别名分派模型（D65 纯逐别名）：给定的别名才写；缺省在终端里逐别名交互映射。
         #[arg(
             long,
-            conflicts_with_all = ["model", "no_model"],
+            conflicts_with_all = ["model", "models", "no_model"],
             help = "Per-alias model mapping, e.g. opus=X,sonnet=Y,haiku=Z; aliases not mentioned stay untouched; omit in a terminal to map each alias interactively"
         )]
         model_map: Option<String>,
-        /// 跳过模型映射（网关透传模型别名时用）。
+        /// 跳过模型映射 / 默认模型（网关透传模型别名时用）。
         #[arg(
             long,
             conflicts_with_all = ["model", "model_map"],
-            help = "Do not touch the model mapping keys"
+            help = "Do not touch the model mapping / default model keys"
         )]
         no_model: bool,
         /// 只展示计划，不写盘。
@@ -357,6 +366,7 @@ pub fn run() -> myapikey_core::Result<()> {
             shared,
             api_key,
             model,
+            models,
             model_map,
             no_model,
             dry_run,
@@ -378,6 +388,7 @@ pub fn run() -> myapikey_core::Result<()> {
                 &commands::UseFlags {
                     scope,
                     model,
+                    models,
                     api_key_style: api_key,
                     dry_run,
                     yes,

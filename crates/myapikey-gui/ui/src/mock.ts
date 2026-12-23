@@ -337,9 +337,29 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
       return ok([
         { id: "claude", name: "Claude Code", detected: true },
         { id: "codex", name: "Codex CLI", detected: true },
+        { id: "opencode", name: "OpenCode CLI", detected: true },
       ] as T);
     case "supply_target_options": {
       const id = args?.targetId ?? args?.target_id;
+      if (id === "opencode") {
+        return ok({
+          scopes: [
+            {
+              scope: "user",
+              label: "User config — all projects on this machine (recommended)",
+            },
+            {
+              scope: "project-shared",
+              label:
+                "Project config, shared — this project only, committed to git; teammates get the key",
+            },
+          ],
+          styles: null,
+          model_kind: "catalog",
+          detected: true,
+          warnings: [],
+        } as T);
+      }
       if (id === "codex") {
         return ok({
           scopes: [
@@ -399,6 +419,24 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
               reason: "Codex speaks the OpenAI API; this record is Anthropic-family",
             } as T);
       }
+      if (targetId === "opencode") {
+        // mock：OpenAI 族与 Anthropic Messages yes；legacy / 自定义硬拒
+        if (rec.protocol === "anthropic-complete") {
+          return ok({
+            verdict: "no",
+            reason_key: "fitOpencodeAnthropicLegacy",
+            reason: "OpenCode has no runtime for legacy Anthropic Text Completions",
+          } as T);
+        }
+        if (rec.protocol === "custom") {
+          return ok({
+            verdict: "no",
+            reason_key: "fitOpencodeCustom",
+            reason: "custom protocol label — OpenCode needs a concrete runtime package",
+          } as T);
+        }
+        return ok({ verdict: "yes", reason_key: null, reason: null } as T);
+      }
       // claude：与 core fit 语义一致——Anthropic 族 yes、OpenAI 族 no、
       // complete/custom confirm
       if (rec.protocol === "anthropic") {
@@ -427,6 +465,7 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
         api_key_style?: boolean;
         mapping?: { opus?: string | null; sonnet?: string | null; haiku?: string | null };
         model?: string | null;
+        models?: string[];
         project_root?: string | null;
       };
       const rec = s.records.find((x) => x.id === req.record_id);
@@ -463,6 +502,36 @@ export function mockInvoke<T>(cmd: string, rawArgs?: Record<string, unknown>): P
           env.CX_BASE_URL = rec.base_url;
           env.CX_TOKEN = rec.api_key;
           if (req.model) env.CX_MODEL = req.model;
+          s.supply.applied = true;
+          save(s);
+        }
+      } else if (req.target_id === "opencode") {
+        const dir =
+          req.scope === "user"
+            ? "~/.config/opencode"
+            : `${req.project_root ?? "/mock/project"}`;
+        path = `${dir}/opencode.jsonc`;
+        if (env.OC_MODEL) old.push({ label: "model", value: env.OC_MODEL });
+        if (env.OC_BASE_URL) old.push({ label: "base url", value: env.OC_BASE_URL });
+        if (env.OC_TOKEN) old.push({ label: "api key", value: mask(env.OC_TOKEN) });
+        const pkg =
+          rec.protocol === "openai"
+            ? "@opencode/ai/providers/openai-compatible/responses"
+            : rec.protocol === "openai-chat"
+              ? "@opencode/ai/providers/openai-compatible"
+              : "@opencode/ai/providers/anthropic-compatible";
+        set.push({ label: "providers.makara.name", value: rec.name });
+        set.push({ label: "providers.makara.package", value: pkg });
+        set.push({ label: "providers.makara.settings.baseURL", value: rec.base_url });
+        set.push({ label: "providers.makara.settings.apiKey", value: mask(rec.api_key) });
+        for (const m of req.models ?? []) {
+          set.push({ label: `providers.makara.models.${m}`, value: "{}" });
+        }
+        if (req.model) set.push({ label: "model", value: `makara/${req.model}` });
+        if (cmd === "supply_apply") {
+          env.OC_BASE_URL = rec.base_url;
+          env.OC_TOKEN = rec.api_key;
+          if (req.model) env.OC_MODEL = `makara/${req.model}`;
           s.supply.applied = true;
           save(s);
         }

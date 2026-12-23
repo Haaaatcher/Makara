@@ -30,6 +30,9 @@ fd-lock = "4"
 # 无头 Linux 可用 --no-default-features 编译安装。
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 toml = "0.8"
+# jsonc-parser：目标配置文件（Claude Code settings.json / OpenCode opencode.json(c)）
+# 的 JSONC 解析与保注释编辑（D83）——cst feature 提供可改写语法树并保留注释/格式
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "socks"] }
 # url：GUI updater 代理需要该类型（tauri-plugin-updater 的 proxy(Url) 签名）；
 # reqwest 的传递依赖，无新增编译单元

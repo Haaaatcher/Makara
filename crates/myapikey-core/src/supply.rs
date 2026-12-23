@@ -1,12 +1,15 @@
 //! 生态适配（D59，docs/design.md §2 ADR）：把 vault 记录供给到各 AI 工具的配置文件。
 //!
 //! 职责与边界：
-//! - 每个"生态"（Claude Code、Codex……）是一个 [`Target`] 实现单元，职责收敛为
-//!   三件事：判定记录协议是否适用（[`Fit`]）、给出目标配置文件路径（[`Scope`]）、
-//!   把凭证写入配置（备份 + 原子写）。
+//! - 每个"生态"（Claude Code、Codex、OpenCode CLI……）是一个 [`Target`] 实现单元，
+//!   职责收敛为三件事：判定记录协议是否适用（[`Fit`]）、给出目标配置文件路径
+//!   （[`Scope`]）、把凭证写入配置（备份 + 原子写）。
 //! - 这是**定向适配**而非通用字段映射引擎（旧配方引擎已随 D17–D23 删除，不翻案）：
 //!   每个 target 写死自己认识的字段路径，上游 schema 变更由 fixture 快照测试先行
 //!   暴露（测试红 = 上游漂移，补适配后更新快照并在此登记核对日期）。
+//! - JSON 类目标配置（Claude Code `settings.json` / OpenCode `opencode.json(c)`）
+//!   共用 `jsonc-parser` 的 JSONC 读写路径（D83）：JSON 是 JSONC 子集，读取接受
+//!   注释与尾逗号，改写经 CST 只动目标字段、既有注释与排版原样保留。
 //! - core 不感知任何 UI：本模块只提供纯逻辑，`use` 命令（CLI）与 GUI 按钮共用。
 //!
 //! 安全约束（D59 + AGENTS.md 铁律）：
@@ -20,7 +23,9 @@
 
 use crate::error::{Error, Result};
 use crate::model::{Protocol, Record};
-use serde_json::{Map, Value};
+use jsonc_parser::cst::{CstInputValue, CstNewlineKind, CstObject, CstRootNode};
+use jsonc_parser::ParseOptions;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -57,6 +62,10 @@ pub mod fit_key {
     pub const CODEX_ANTHROPIC_FAMILY: &str = "fitCodexAnthropicFamily";
     /// Codex × 自定义标签。
     pub const CODEX_CUSTOM: &str = "fitCodexCustom";
+    /// OpenCode × legacy Text Completions（无运行时包）。
+    pub const OPENCODE_ANTHROPIC_LEGACY: &str = "fitOpencodeAnthropicLegacy";
+    /// OpenCode × 自定义标签（无法映射运行时包）。
+    pub const OPENCODE_CUSTOM: &str = "fitOpencodeCustom";
 }
 
 /// 供给目标的配置面警示（D70）：key = 稳定提示键（GUI 双语查表），
@@ -139,9 +148,14 @@ pub struct ApplyOptions {
     /// 2026-11-18 经官方文档核对（`ANTHROPIC_SMALL_FAST_MODEL` 已废弃，
     /// 不使用）。仅 [`ModelKind::Aliases`] 型目标消费。
     pub model_mapping: ModelMapping,
-    /// 主模型（D66）：写入目标的主模型键（Codex：顶层 `model`）。仅
-    /// [`ModelKind::Main`] 型目标消费；`None` = 不动该键。
+    /// 主模型（D66）：写入目标的主模型键（Codex：顶层 `model`；OpenCode：
+    /// 顶层 `model` 默认模型）。仅 [`ModelKind::Main`] / [`ModelKind::Catalog`]
+    /// 型目标消费；`None` = 不动该键。
     pub model: Option<String>,
+    /// 要写入目标的模型清单（D86）：OpenCode 的 `providers.makara.models`
+    /// **只写这里选中的集合**（未选中的既有模型条目被移除）。仅
+    /// [`ModelKind::Catalog`] 型目标消费；非空且必须取自记录模型列表。
+    pub models: Vec<String>,
 }
 
 /// 一次写入计划中的单个字段。
@@ -188,6 +202,10 @@ pub enum ModelKind {
     Aliases,
     /// 单一主模型键（消费 [`ApplyOptions::model`]），如 Codex 顶层 `model`。
     Main,
+    /// 模型清单多选 + 默认模型（消费 [`ApplyOptions::models`] 与
+    /// [`ApplyOptions::model`]），如 OpenCode `providers.makara.models` +
+    /// 顶层 `model`。
+    Catalog,
 }
 
 /// 目标配置文件中"当前已供给的凭证"（供写入前展示被替换的旧值）。
@@ -305,11 +323,11 @@ pub trait Target {
 }
 
 /// 全部已接入的生态目标（D59 接入顺序：Claude Code → Codex（D66）→
-/// Gemini CLI 后续逐个追加——追加 = 新增一个 [`Target`] 实现 + 在此
-/// 登记 + fixture 测试）。
+/// OpenCode CLI（D83）→ Gemini CLI 后续逐个追加——追加 = 新增一个
+/// [`Target`] 实现 + 在此登记 + fixture 测试）。
 #[must_use]
 pub fn all_targets() -> Vec<Box<dyn Target>> {
-    vec![Box::new(ClaudeCode), Box::new(Codex)]
+    vec![Box::new(ClaudeCode), Box::new(Codex), Box::new(OpenCode)]
 }
 
 /// 按稳定标识查找目标。
@@ -447,7 +465,7 @@ impl Target for ClaudeCode {
     }
 
     fn current(&self, path: &Path) -> Result<Option<SuppliedCreds>> {
-        let Some(value) = read_settings(path)? else {
+        let Some(value) = read_json_value(path)? else {
             return Ok(None);
         };
         let env = value.get("env").and_then(Value::as_object);
@@ -475,10 +493,16 @@ impl Target for ClaudeCode {
         dry_run: bool,
     ) -> Result<ApplyOutcome> {
         // 既有配置原样载入（缺失 = 从空对象起步）；损坏即中止——覆盖坏
-        // 文件等于销毁用户手写的全部其他设置
-        let (existing, existed) = match read_settings(path)? {
-            Some(v) => (v, true),
-            None => (Value::Object(Map::new()), false),
+        // 文件等于销毁用户手写的全部其他设置。JSON 与 JSONC（注释/尾逗号）
+        // 走同一解析/改写路径（D83：Claude 与 OpenCode 共享 jsonc-parser），
+        // 改写经 CST 只动目标字段、既有注释与排版原样保留。
+        let (root, existing, existed) = match read_json_document(path)? {
+            Some((root, value)) => (root, value, true),
+            None => (
+                new_json_root(path)?,
+                Value::Object(serde_json::Map::new()),
+                false,
+            ),
         };
 
         // 备份语义：只在"接入 makara 前的原始文件"尚无备份时创建一次，
@@ -504,30 +528,15 @@ impl Target for ClaudeCode {
         }
 
         // ---- 实际写盘（以下步骤任一失败都不破坏原文件）----
-        let mut root = existing;
-        merge_env(&mut root, record, &opts, path)?;
-        let serialized = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&root)
-                .map_err(|e| Error::Serde(format!("settings serialization failed: {e}")))?
-        );
+        merge_env(&root, record, &opts, path)?;
+        let serialized = render_json_root(&root);
 
         if outcome.backup_new {
             if let Some(bak) = &outcome.backup {
                 std::fs::copy(path, bak)?;
             }
         }
-        std::fs::create_dir_all(parent_of(path))?;
-        // 原子写：同目录临时文件 + rename（config.rs 同款）；token 落盘
-        // 的文件收 0600（unix），Windows 上 mode 无意义、属主已隔离
-        let tmp = tmp_path(path);
-        std::fs::write(&tmp, serialized.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)?;
+        write_config_atomic(path, &serialized)?;
 
         Ok(ApplyOutcome {
             dry_run: false,
@@ -582,30 +591,24 @@ fn plan_writes(
 /// 映射三键，并移除另一形态旧 token（键不存在时 remove 是无害空操作，
 /// 与 [`plan_writes`] 预告的 `removes` 语义一致）。
 ///
+/// 经 CST 节点级改写：`env` 与其中其他键、文件内注释/排版原样保留。
+///
 /// # Errors
-/// `env` 键被非对象值占用时返回 [`Error::Format`]（[`bad_shape`]）。
-fn merge_env(root: &mut Value, record: &Record, opts: &ApplyOptions, path: &Path) -> Result<()> {
-    let env_entry = root
-        .as_object_mut()
-        .ok_or_else(|| bad_shape(path))?
-        .entry("env")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let env = env_entry.as_object_mut().ok_or_else(|| bad_shape(path))?;
-    env.insert(
-        "ANTHROPIC_BASE_URL".to_string(),
-        Value::String(record.base_url.clone()),
-    );
+/// 根不是对象、或 `env` 键被非对象值占用时返回 [`Error::Format`]。
+fn merge_env(root: &CstRootNode, record: &Record, opts: &ApplyOptions, path: &Path) -> Result<()> {
+    let obj = root
+        .object_value()
+        .ok_or_else(|| Error::Format(format!("{} must contain a JSON object", path.display())))?;
+    let env = cst_child_object(&obj, "env", path)?;
+    cst_set_string(&env, "ANTHROPIC_BASE_URL", &record.base_url);
     let (token_key, other_token_key) = token_keys(opts.api_key_style);
-    env.insert(token_key.to_string(), Value::String(record.api_key.clone()));
+    cst_set_string(&env, token_key, &record.api_key);
     for (role, m) in opts.model_mapping.roles() {
         if let Some(m) = m {
-            env.insert(
-                format!("ANTHROPIC_DEFAULT_{role}_MODEL"),
-                Value::String(m.clone()),
-            );
+            cst_set_string(&env, &format!("ANTHROPIC_DEFAULT_{role}_MODEL"), m);
         }
     }
-    env.remove(other_token_key);
+    cst_remove(&env, other_token_key);
     Ok(())
 }
 
@@ -642,32 +645,145 @@ fn parent_of(path: &Path) -> PathBuf {
     path.parent().map_or_default(Path::to_path_buf)
 }
 
-/// 读取并解析目标配置文件；不存在返回 `None`。
+/// JSONC 解析选项（D83）：接受注释与尾逗号（OpenCode 官方语法，Claude
+/// settings.json 同口径读取），其余宽松扩展全部关闭——单引号字符串、
+/// 缺少逗号、十六进制数等仍按非法输入拒绝，保持严格 JSON 的错误面。
+fn jsonc_parse_options() -> ParseOptions {
+    ParseOptions {
+        allow_comments: true,
+        allow_loose_object_property_names: false,
+        allow_trailing_commas: true,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    }
+}
+
+/// 读取并解析 JSON/JSONC 对象配置。
+///
+/// 返回（保注释可改写的 CST 根，等价 `Value` 快照——计划/读取旧值用）。
+/// 文件不存在返回 `Ok(None)`；根必须是对象（数组/标量/空文件一律拒绝，
+/// 避免把用户手写配置覆盖成对象）。写入后注释与排版由 CST 原样保留。
 ///
 /// # Errors
-/// 文件存在但不是合法 JSON 对象时返回 [`Error::Format`]。
-fn read_settings(path: &Path) -> Result<Option<Value>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+/// 读取失败、不是合法 JSON/JSONC、或根不是对象时返回 [`Error::Format`]。
+fn read_json_document(path: &Path) -> Result<Option<(CstRootNode, Value)>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let value: Value = serde_json::from_slice(&bytes)
+    let root = CstRootNode::parse(&raw, &jsonc_parse_options())
         .map_err(|e| Error::Format(format!("{} is not valid JSON: {e}", path.display())))?;
+    let Some(value) = root.to_serde_value() else {
+        return Err(Error::Format(format!(
+            "{} must contain a JSON object",
+            path.display()
+        )));
+    };
     if !value.is_object() {
         return Err(Error::Format(format!(
             "{} must contain a JSON object",
             path.display()
         )));
     }
-    Ok(Some(value))
+    Ok(Some((root, value)))
 }
 
-/// `env` 之外的根级结构不是对象（`read_settings` 已保证根是对象，
-/// 此处仅防御 `env` 键被占用为非对象值——如用户手写 `"env": []`）。
-fn bad_shape(path: &Path) -> Error {
+/// 只读快照（旧值展示 / 计划用）：CST 物化成 `Value` 后即释放。
+///
+/// # Errors
+/// 同 [`read_json_document`]。
+fn read_json_value(path: &Path) -> Result<Option<Value>> {
+    Ok(read_json_document(path)?.map(|(_, value)| value))
+}
+
+/// 新建配置文档的空对象根（首次写入从 `{}` 起步，后续经 CST 追加字段）。
+///
+/// # Errors
+/// 解析固定字面量失败（理论上不可能）时返回 [`Error::Format`]。
+fn new_json_root(path: &Path) -> Result<CstRootNode> {
+    CstRootNode::parse("{}\n", &jsonc_parse_options())
+        .map_err(|e| Error::Format(format!("{} initial parse failed: {e}", path.display())))
+}
+
+/// CST → 落盘文本：原样输出并保证文件以换行结尾（沿用原文件换行风格，
+/// 新建文件为 LF）。
+fn render_json_root(root: &CstRootNode) -> String {
+    let mut out = root.to_string();
+    if !out.ends_with('\n') {
+        out.push_str(match root.newline_kind() {
+            CstNewlineKind::CarriageReturnLineFeed => "\r\n",
+            CstNewlineKind::CarriageReturn => "\r",
+            CstNewlineKind::LineFeed => "\n",
+        });
+    }
+    out
+}
+
+/// 取/建 CST 对象中的对象子字段。
+///
+/// 既有键被非对象值占用时拒绝改写（与旧 `env` 形状校验同口径——覆盖
+/// 用户手写的非对象值等于丢数据）。
+///
+/// # Errors
+/// 子字段存在但不是对象时返回 [`Error::Format`]。
+fn cst_child_object(parent: &CstObject, key: &str, path: &Path) -> Result<CstObject> {
+    if let Some(prop) = parent.get(key) {
+        return prop
+            .value()
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| bad_shape(path, key));
+    }
+    parent.append(key, CstInputValue::Object(Vec::new()));
+    parent.object_value(key).ok_or_else(|| bad_shape(path, key))
+}
+
+/// 设置 CST 对象的字符串字段：已存在则改值（保留键序与注释），否则追加。
+fn cst_set_string(obj: &CstObject, key: &str, value: &str) {
+    match obj.get(key) {
+        Some(prop) => prop.set_value(CstInputValue::String(value.to_string())),
+        None => {
+            obj.append(key, CstInputValue::String(value.to_string()));
+        }
+    }
+}
+
+/// 删除 CST 对象的字段（不存在为无操作；逗号由 CST 一并整理）。
+fn cst_remove(obj: &CstObject, key: &str) {
+    if let Some(prop) = obj.get(key) {
+        prop.remove();
+    }
+}
+
+/// 原子写目标配置文件：建父目录 → 同目录临时文件 → 收 0600（unix）→
+/// rename 替换；任一步失败原文件保持完好（D59 安全细则）。
+///
+/// 临时文件名 `<file>.tmp` 与 rename 同盘，避免跨卷非原子。
+///
+/// # Errors
+/// 建目录 / 写临时文件 / 设权限 / rename 任一步失败返回 [`Error::Io`]。
+fn write_config_atomic(path: &Path, content: &str) -> Result<()> {
+    std::fs::create_dir_all(parent_of(path))?;
+    let tmp = tmp_path(path);
+    std::fs::write(&tmp, content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 对象字段形状不对（键被非对象值占用）的统一拒绝。
+fn bad_shape(path: &Path, key: &str) -> Error {
     Error::Format(format!(
-        "{} has a non-object `env` key; fix it by hand before applying",
+        "{} has a non-object `{key}` key; fix it by hand before applying",
         path.display()
     ))
 }
@@ -873,16 +989,7 @@ impl Target for Codex {
                 std::fs::copy(path, bak)?;
             }
         }
-        std::fs::create_dir_all(parent_of(path))?;
-        // 原子写（config.rs 同款）；token 落盘的文件收 0600（unix）
-        let tmp = tmp_path(path);
-        std::fs::write(&tmp, serialized.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)?;
+        write_config_atomic(path, &serialized)?;
 
         Ok(ApplyOutcome {
             dry_run: false,
@@ -952,7 +1059,9 @@ fn codex_merge(
     opts: &ApplyOptions,
     path: &Path,
 ) -> Result<()> {
-    let table = root.as_table_mut().ok_or_else(|| bad_shape(path))?;
+    let table = root
+        .as_table_mut()
+        .ok_or_else(|| bad_shape(path, "model_providers"))?;
     table.insert(
         "model_provider".to_string(),
         toml::Value::String(CODEX_PROVIDER_ID.to_string()),
@@ -963,11 +1072,15 @@ fn codex_merge(
     let providers = table
         .entry("model_providers")
         .or_insert_with(|| toml::Value::Table(toml::map::Map::default()));
-    let providers_table = providers.as_table_mut().ok_or_else(|| bad_shape(path))?;
+    let providers_table = providers
+        .as_table_mut()
+        .ok_or_else(|| bad_shape(path, "model_providers"))?;
     let makara = providers_table
         .entry(CODEX_PROVIDER_ID.to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::default()));
-    let makara_table = makara.as_table_mut().ok_or_else(|| bad_shape(path))?;
+    let makara_table = makara
+        .as_table_mut()
+        .ok_or_else(|| bad_shape(path, "model_providers.makara"))?;
     makara_table.insert(
         "name".to_string(),
         toml::Value::String("Makara supplied".to_string()),
@@ -1006,6 +1119,525 @@ fn read_toml(path: &Path) -> Result<Option<toml::Value>> {
         )));
     }
     Ok(Some(value))
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode CLI（D83 第三个接入的生态）
+// ---------------------------------------------------------------------------
+
+/// OpenCode CLI 适配器（基线 **2.6.7**，`@opencode/cli`，2026-12-23 核对）。
+///
+/// 配置面（官方文档 + schema `https://opencode.ai/config.json` 核对，漂移由
+/// fixture 快照测试锁定）：
+///
+/// | Scope | 文件 | 说明 |
+/// |---|---|---|
+/// | [`Scope::User`] | `~/.config/opencode/opencode.json(c)` | 全局生效 |
+/// | [`Scope::ProjectShared`] | `<root>/(.opencode/)opencode.json(c)` | 项目共享、通常提交 |
+///
+/// - OpenCode 没有 gitignored 的项目个人变体（无 `.local` 对应物）——
+///   支持范围只有用户级与项目共享级（后者须显式 `--shared`）。
+/// - 同一目录下 `.jsonc` 晚于 `.json` 加载（冲突时胜出），`.opencode/` 目录
+///   晚于直接文件——路径取「既有文件里优先级最高者」，都不存在才新建
+///   `opencode.json`。
+/// - 文件按 **JSONC** 解析（注释与尾逗号合法；与 Claude Code 共享
+///   `jsonc-parser` 路径，D83）：改写只动托管字段，注释与排版原样保留。
+/// - `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT` / 项目配置等覆盖源可能
+///   压过全局配置（URL 与模型由用户自行管理，不在本适配器探测范围）。
+///
+/// 写入形态（v2 schema，`providers` 复数）：
+/// - `providers.makara.name` ← `record.name`（记录名作为 UI 分组显示名，D88；
+///   记录名为空时回退 `"Makara"`）；
+/// - `providers.makara.package` ← 协议标签映射的运行时包（见
+///   [`opencode_package`]，不推断——只看用户手填的 [`Protocol`]）；
+/// - `providers.makara.settings.baseURL` ← `record.base_url`（**原样，不归一化**）；
+/// - `providers.makara.settings.apiKey` ← `record.api_key`（明文落盘，与 Claude
+///   / Codex 同级；文件收 0600）；
+/// - `providers.makara.models` ← **只写 [`ApplyOptions::models`] 选中的模型**
+///   （必填，取自记录模型列表，D86）：选中的既有条目保留用户自定义字段，
+///   未选中的既有条目移除；
+/// - 顶层 `model` ← `"makara/<model>"`（仅 [`ApplyOptions::model`] 有值时且
+///   必须是选中模型之一；`None` 不动既有默认模型）。
+///
+/// **凭据优先级注意**：OpenCode 2 的已保存账号（`/connect` 或
+/// `opencode auth login`，存 `opencode.db`）优先于环境变量，再优先于配置里的
+/// `settings.apiKey`。若用户曾对 `makara` 这个 provider 连接过账号会盖过本
+/// 适配器写入的 key——本适配器不读 SQLite（不引额外依赖），以独立 provider
+/// id `makara` 限定碰撞面，用户侧解法是 `opencode auth logout makara <label>`。
+pub struct OpenCode;
+
+/// OpenCode 自定义 provider 的稳定 id（模型引用前缀 `makara/<model>`）。
+const OPENCODE_PROVIDER_ID: &str = "makara";
+
+/// OpenCode 配置文件名（`.jsonc` 晚于 `.json` 加载，优先改写已有 `.jsonc`）。
+const OPENCODE_JSON: &str = "opencode.json";
+const OPENCODE_JSONC: &str = "opencode.jsonc";
+
+/// OpenCode 运行时代理包的协议映射（D28 标签 → v2 package，不做推断）。
+///
+/// 返回 `None` 表示该协议标签在 OpenCode 2 无对应运行时（legacy Anthropic
+/// Text Completions 无运行时；`Custom` 标签信息不足以选包，均在
+/// [`OpenCode::fit`] 硬拒）。
+fn opencode_package(protocol: &Protocol) -> Option<&'static str> {
+    match protocol {
+        Protocol::OpenAi => Some("@opencode/ai/providers/openai-compatible/responses"),
+        Protocol::OpenAiChat => Some("@opencode/ai/providers/openai-compatible"),
+        Protocol::Anthropic => Some("@opencode/ai/providers/anthropic-compatible"),
+        Protocol::AnthropicComplete | Protocol::Custom { .. } => None,
+    }
+}
+
+/// OpenCode 用户级配置目录：`<home>/.config/opencode`。
+///
+/// 官方文档明确该路径在 macOS / Linux / Windows 一致（不随 Windows 的
+/// AppData 变化，本机实测确认）；不读 `XDG_CONFIG_HOME`——路径全部由传入的
+/// `user_home` 推导，测试隔离不依赖进程环境。
+fn opencode_config_dir(user_home: &Path) -> PathBuf {
+    user_home.join(".config").join("opencode")
+}
+
+/// 目录内既有配置文件的优先级选择：按 `names` 顺序取第一个存在的文件，
+/// 都不存在时返回 `dir/<default>`。
+fn existing_config_first(dir: &Path, names: &[&str], default: &str) -> PathBuf {
+    for name in names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    dir.join(default)
+}
+
+/// OpenCode provider 展示名的最大字符数（Unicode 标量，D89）：OpenCode
+/// schema 对 `name` 没有长度/字符集约束，这里是产品侧显示护栏——超长名称
+/// 截断为 47 字符 + `…`，避免模型选择器被极端记录名撑爆。
+const OPENCODE_PROVIDER_NAME_MAX_CHARS: usize = 48;
+
+/// OpenCode provider 的展示名（D88/D89）：用**记录名**当组名——UI 里
+/// `provider / model` 的分组标签就是它，写死 "Makara" 会让多条记录无法辨认。
+///
+/// 规范化（仅展示名，不改记录本身）：
+/// - 去掉首尾空白，内部连续空白/控制字符（换行、制表、NUL 等）折叠为一个空格；
+/// - 超过 [`OPENCODE_PROVIDER_NAME_MAX_CHARS`] 个字符截断并加 `…`；
+/// - 规范化为空（异常数据）时回退 `"Makara"`。
+///
+/// 其余合法符号（中文、斜杠、引号、emoji 等）原样保留，JSONC 序列化负责转义；
+/// OpenCode 的 `name` 只是显示名，provider 引用仍固定用 id `makara`。
+fn opencode_provider_name(record: &Record) -> String {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    for ch in record.name.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.is_empty() {
+        return "Makara".to_string();
+    }
+    if cleaned.chars().count() > OPENCODE_PROVIDER_NAME_MAX_CHARS {
+        let mut truncated: String = cleaned
+            .chars()
+            .take(OPENCODE_PROVIDER_NAME_MAX_CHARS - 1)
+            .collect();
+        truncated.push('…');
+        return truncated;
+    }
+    cleaned
+}
+
+/// 校验并规范化 OpenCode 的模型选择（D86）：至少选一个、必须来自记录
+/// 模型列表、去重保序；`opts.model`（默认模型）有值时必须是选中集合的一员。
+///
+/// # Errors
+/// 记录无模型、未选模型、选中了记录里没有的模型、或默认模型不在选中
+/// 集合时返回 [`Error::Usage`]。
+fn opencode_selected_models(record: &Record, opts: &ApplyOptions) -> Result<Vec<String>> {
+    if record.models.is_empty() {
+        return Err(Error::Usage(
+            "record has no models; add models via `makara edit` first".into(),
+        ));
+    }
+    let mut selected: Vec<String> = Vec::new();
+    for raw in &opts.models {
+        let model = raw.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if !record.models.iter().any(|m| m == model) {
+            return Err(Error::Usage(format!(
+                "model '{model}' is not on this record; available: {}",
+                record.models.join(", ")
+            )));
+        }
+        if !selected.iter().any(|m| m == model) {
+            selected.push(model.to_string());
+        }
+    }
+    if selected.is_empty() {
+        return Err(Error::Usage(
+            "select at least one model to write to OpenCode".into(),
+        ));
+    }
+    if let Some(default) = &opts.model {
+        if !selected.iter().any(|m| m == default) {
+            return Err(Error::Usage(format!(
+                "default model '{default}' must be one of the selected models"
+            )));
+        }
+    }
+    Ok(selected)
+}
+
+impl Target for OpenCode {
+    fn id(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "OpenCode CLI"
+    }
+
+    fn fit(&self, protocol: &Protocol) -> Fit {
+        match protocol {
+            // OpenAI Responses / Chat、Anthropic Messages：均有兼容包
+            Protocol::OpenAi | Protocol::OpenAiChat | Protocol::Anthropic => Fit::Yes,
+            // legacy Text Completions：OpenCode 2 无对应运行时包——硬拒
+            Protocol::AnthropicComplete => Fit::No {
+                key: fit_key::OPENCODE_ANTHROPIC_LEGACY,
+                message: "OpenCode has no runtime for legacy Anthropic Text Completions; \
+                          relabel the record if the endpoint serves the Messages API"
+                    .to_string(),
+            },
+            // 自定义标签：无法确定运行时包（不推断协议）——硬拒
+            Protocol::Custom { .. } => Fit::No {
+                key: fit_key::OPENCODE_CUSTOM,
+                message: "custom protocol label — OpenCode needs a concrete runtime package; \
+                          relabel the record as openai, openai-chat, or anthropic"
+                    .to_string(),
+            },
+        }
+    }
+
+    fn detect(&self, user_home: &Path) -> bool {
+        opencode_config_dir(user_home).is_dir()
+    }
+
+    fn settings_path(&self, scope: Scope, user_home: &Path, project_root: &Path) -> PathBuf {
+        match scope {
+            Scope::User => existing_config_first(
+                &opencode_config_dir(user_home),
+                &[OPENCODE_JSONC, OPENCODE_JSON],
+                OPENCODE_JSON,
+            ),
+            // OpenCode 无 gitignored 项目变体：项目级一律走共享变体（`--shared`）
+            Scope::ProjectLocal | Scope::ProjectShared => {
+                // 高优先级在前：`.opencode/` 目录晚于直接文件加载；
+                // 同目录 `.jsonc` 晚于 `.json` 加载
+                let dot = project_root.join(".opencode");
+                let candidates = [
+                    dot.join(OPENCODE_JSONC),
+                    dot.join(OPENCODE_JSON),
+                    project_root.join(OPENCODE_JSONC),
+                    project_root.join(OPENCODE_JSON),
+                ];
+                candidates
+                    .iter()
+                    .find(|p| p.is_file())
+                    .cloned()
+                    .unwrap_or_else(|| project_root.join(OPENCODE_JSON))
+            }
+        }
+    }
+
+    fn supported_scopes(&self) -> Vec<(Scope, String)> {
+        vec![
+            (
+                Scope::User,
+                "User config — all projects on this machine (recommended)".to_string(),
+            ),
+            (
+                Scope::ProjectShared,
+                "Project config, shared — this project only, committed to git; teammates get the key"
+                    .to_string(),
+            ),
+        ]
+    }
+
+    // OpenCode 凭证单一路径（settings.apiKey）——无形态之分（D62 None 语义）
+    fn credential_styles(&self) -> Option<Vec<(bool, String)>> {
+        None
+    }
+
+    fn model_kind(&self) -> Option<ModelKind> {
+        Some(ModelKind::Catalog)
+    }
+
+    /// OpenCode 暂不探测运行期状态：凭据优先级陷阱（已保存账号压过配置）
+    /// 在 SQLite 中，检测需新依赖或依赖后台服务输出，按不引额外依赖口径
+    /// 留给文档约定（见 [`OpenCode`] 文档）。
+    fn config_warnings(&self, _user_home: &Path) -> Vec<SupplyWarning> {
+        Vec::new()
+    }
+
+    fn current(&self, path: &Path) -> Result<Option<SuppliedCreds>> {
+        let Some(value) = read_json_value(path)? else {
+            return Ok(None);
+        };
+        let makara = value
+            .get("providers")
+            .and_then(|p| p.get(OPENCODE_PROVIDER_ID));
+        let settings = makara.and_then(|p| p.get("settings"));
+        let get = |obj: Option<&Value>, key: &str| {
+            obj.and_then(|o| o.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        // 顶层 model 支持字符串 `provider/model` 与对象形态
+        // `{ "providerID": "...", "model": "..." }`（schema 两形态都合法）
+        let model = value.get("model").and_then(|m| match m {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(o) => {
+                let provider = o.get("providerID").and_then(Value::as_str)?;
+                let model = o.get("model").and_then(Value::as_str)?;
+                Some(format!("{provider}/{model}"))
+            }
+            _ => None,
+        });
+        Ok(Some(SuppliedCreds {
+            base_url: get(settings, "baseURL"),
+            api_key: get(settings, "apiKey"),
+            model,
+            ..SuppliedCreds::default()
+        }))
+    }
+
+    fn apply(
+        &self,
+        record: &Record,
+        path: &Path,
+        opts: ApplyOptions,
+        dry_run: bool,
+    ) -> Result<ApplyOutcome> {
+        let package = opencode_package(&record.protocol).ok_or_else(|| {
+            Error::Usage("this protocol has no runtime package for OpenCode CLI".to_string())
+        })?;
+        let selected = opencode_selected_models(record, &opts)?;
+
+        // 既有配置原样载入（缺失 = 从空对象起步）；损坏即中止——覆盖坏
+        // 文件等于销毁用户手写的全部其他设置；JSONC 注释/排版经 CST 保留
+        let (root, existing, existed) = match read_json_document(path)? {
+            Some((root, value)) => (root, value, true),
+            None => (
+                new_json_root(path)?,
+                Value::Object(serde_json::Map::new()),
+                false,
+            ),
+        };
+        // 托管容器形状提前校验（dry-run 与实际写盘同口径）：计划需要读取
+        // 既有模型表来算移除项；任一托管容器被非对象值占用时在出计划前
+        // 拒绝，避免干跑成功而实际写入才报错。
+        opencode_validate_shapes(&existing, path)?;
+
+        // 备份语义与 Claude / Codex 一致：只建一次"接入 makara 前的原貌"
+        let backup = existed.then(|| backup_path(path));
+        let backup_new = backup.as_ref().is_some_and(|bak| !bak.exists());
+
+        let (writes, removes) = opencode_plan(&existing, record, &opts, &selected, package);
+        let note = opencode_note(record);
+
+        let outcome = ApplyOutcome {
+            path: path.to_path_buf(),
+            backup,
+            backup_new,
+            writes,
+            removes,
+            note,
+            dry_run: true,
+        };
+        if dry_run {
+            return Ok(outcome);
+        }
+
+        // ---- 实际写盘（以下步骤任一失败都不破坏原文件）----
+        opencode_merge(&root, record, &opts, &selected, package, path)?;
+        let serialized = render_json_root(&root);
+
+        if outcome.backup_new {
+            if let Some(bak) = &outcome.backup {
+                std::fs::copy(path, bak)?;
+            }
+        }
+        write_config_atomic(path, &serialized)?;
+
+        Ok(ApplyOutcome {
+            dry_run: false,
+            ..outcome
+        })
+    }
+}
+
+/// 提前校验 OpenCode 托管容器形状（与 [`opencode_merge`] 里
+/// `cst_child_object` 的拒绝条件同口径）：`providers`、
+/// `providers.makara`、`providers.makara.settings`、
+/// `providers.makara.models` 只要存在就必须是对象。计划与真实写盘都先过
+/// 这一关，dry-run 不会给出实际写盘才会失败的假计划。
+///
+/// # Errors
+/// 上述任一容器存在但不是对象时返回 [`Error::Format`]。
+fn opencode_validate_shapes(existing: &Value, path: &Path) -> Result<()> {
+    let Some(providers) = existing.get("providers") else {
+        return Ok(());
+    };
+    if !providers.is_object() {
+        return Err(bad_shape(path, "providers"));
+    }
+    let Some(makara) = providers.get(OPENCODE_PROVIDER_ID) else {
+        return Ok(());
+    };
+    if !makara.is_object() {
+        return Err(bad_shape(path, "providers.makara"));
+    }
+    for key in ["settings", "models"] {
+        if makara.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(bad_shape(path, key));
+        }
+    }
+    Ok(())
+}
+
+/// 构造 OpenCode 写入计划（dry-run 展示与实际写共用同一套字段语义）。
+///
+/// 只写 `selected` 集合：缺失的选中模型补 `{}`；既有模型条目保留用户
+/// 自定义字段不覆盖、计划里不重复列出；既有但未选中的模型列入 `removes`。
+fn opencode_plan(
+    existing: &Value,
+    record: &Record,
+    opts: &ApplyOptions,
+    selected: &[String],
+    package: &str,
+) -> (Vec<FieldWrite>, Vec<String>) {
+    let prefix = format!("providers.{OPENCODE_PROVIDER_ID}");
+    let mut writes = vec![
+        FieldWrite {
+            path: format!("{prefix}.name"),
+            value: opencode_provider_name(record),
+            secret: false,
+        },
+        FieldWrite {
+            path: format!("{prefix}.package"),
+            value: package.to_string(),
+            secret: false,
+        },
+        FieldWrite {
+            path: format!("{prefix}.settings.baseURL"),
+            value: record.base_url.clone(),
+            secret: false,
+        },
+        FieldWrite {
+            path: format!("{prefix}.settings.apiKey"),
+            value: record.api_key.clone(),
+            secret: true,
+        },
+    ];
+    let existing_models = existing
+        .get("providers")
+        .and_then(|p| p.get(OPENCODE_PROVIDER_ID))
+        .and_then(|p| p.get("models"))
+        .and_then(Value::as_object);
+    for model in selected {
+        if existing_models.is_some_and(|models| models.contains_key(model)) {
+            continue;
+        }
+        writes.push(FieldWrite {
+            path: format!("{prefix}.models.{model}"),
+            value: "{}".to_string(),
+            secret: false,
+        });
+    }
+    let mut removes = Vec::new();
+    if let Some(models) = existing_models {
+        for key in models.keys() {
+            if !selected.iter().any(|m| m == key) {
+                removes.push(format!("{prefix}.models.{key}"));
+            }
+        }
+    }
+    if let Some(model) = &opts.model {
+        writes.push(FieldWrite {
+            path: "model".to_string(),
+            value: format!("{OPENCODE_PROVIDER_ID}/{model}"),
+            secret: false,
+        });
+    }
+    (writes, removes)
+}
+
+/// OpenCode 计划提示（与值原样/不推断铁律一致，只提醒不改写）：
+/// `base_url` 不以 `/v1` 结尾时提醒——OpenCode 自定义 provider 惯例要求
+/// `/v1` 前缀，写入按原样（可能 404，由用户改记录而非适配器归一化）。
+fn opencode_note(record: &Record) -> Option<String> {
+    if record.base_url.trim_end_matches('/').ends_with("/v1") {
+        None
+    } else {
+        Some(
+            "base_url is written verbatim; OpenCode custom providers usually expect it to end with /v1"
+                .to_string(),
+        )
+    }
+}
+
+/// 把 OpenCode 供给字段合入 CST 根：providers.makara 的 name / package /
+/// settings.baseURL / settings.apiKey / models（**只保留选中的模型**，未选中的
+/// 既有条目移除）与顶层 model；其余键（其他 provider、用户自定义
+/// headers/discovery、既有注释）原样保留。
+///
+/// # Errors
+/// 根非对象，或 `providers` / `providers.makara` / `settings` / `models`
+/// 被非对象值占用时返回 [`Error::Format`]。
+fn opencode_merge(
+    root: &CstRootNode,
+    record: &Record,
+    opts: &ApplyOptions,
+    selected: &[String],
+    package: &str,
+    path: &Path,
+) -> Result<()> {
+    let obj = root
+        .object_value()
+        .ok_or_else(|| Error::Format(format!("{} must contain a JSON object", path.display())))?;
+    let providers = cst_child_object(&obj, "providers", path)?;
+    let makara = cst_child_object(&providers, OPENCODE_PROVIDER_ID, path)?;
+    cst_set_string(&makara, "name", &opencode_provider_name(record));
+    cst_set_string(&makara, "package", package);
+    let settings = cst_child_object(&makara, "settings", path)?;
+    cst_set_string(&settings, "baseURL", &record.base_url);
+    cst_set_string(&settings, "apiKey", &record.api_key);
+    let models_obj = cst_child_object(&makara, "models", path)?;
+    for prop in models_obj.properties() {
+        if let Some(name) = prop.decoded_name() {
+            if !selected.iter().any(|m| m == &name) {
+                prop.remove();
+            }
+        }
+    }
+    for model in selected {
+        // 既有模型条目保留用户自定义字段（limit / capabilities 等）；缺失才补 {}
+        if models_obj.get(model).is_none() {
+            models_obj.append(model, CstInputValue::Object(Vec::new()));
+        }
+    }
+    if let Some(model) = &opts.model {
+        cst_set_string(&obj, "model", &format!("{OPENCODE_PROVIDER_ID}/{model}"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,6 +1901,7 @@ mod tests {
                     api_key_style: true,
                     model_mapping: ModelMapping::default(),
                     model: None,
+                    models: Vec::new(),
                 },
                 false,
             )
@@ -1741,6 +2374,556 @@ wire_api = "chat"
         assert!(v["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
     }
 
+    // ---- OpenCode CLI（D83）----
+
+    /// 一条标准 OpenCode 测试记录（OpenAI Chat 标签 + 两个模型）。
+    fn opencode_record() -> Record {
+        Record {
+            protocol: Protocol::OpenAiChat,
+            models: vec!["model-a".into(), "model-b".into()],
+            ..openai_record()
+        }
+    }
+
+    fn opencode_applied_json(path: &Path) -> Value {
+        read_json_value(path)
+            .expect("read opencode config")
+            .expect("config must exist")
+    }
+
+    fn opencode_opts(models: &[&str], default: Option<&str>) -> ApplyOptions {
+        ApplyOptions {
+            model: default.map(str::to_string),
+            models: models.iter().map(|s| (*s).to_string()).collect(),
+            ..ApplyOptions::default()
+        }
+    }
+
+    #[test]
+    fn opencode_fit_gates_by_protocol_family() {
+        let t = OpenCode;
+        assert_eq!(t.fit(&Protocol::OpenAi), Fit::Yes);
+        assert_eq!(t.fit(&Protocol::OpenAiChat), Fit::Yes);
+        assert_eq!(t.fit(&Protocol::Anthropic), Fit::Yes);
+
+        match t.fit(&Protocol::AnthropicComplete) {
+            Fit::No { key, message } => {
+                assert_eq!(key, fit_key::OPENCODE_ANTHROPIC_LEGACY);
+                assert!(message.contains("Text Completions"));
+            }
+            other => panic!("legacy Anthropic 必须硬拒，实际 {other:?}"),
+        }
+        match t.fit(&Protocol::Custom {
+            name: "gateway".into(),
+        }) {
+            Fit::No { key, message } => {
+                assert_eq!(key, fit_key::OPENCODE_CUSTOM);
+                assert!(message.contains("runtime package"));
+            }
+            other => panic!("Custom 标签必须硬拒，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opencode_package_mapping_is_label_driven() {
+        assert_eq!(
+            opencode_package(&Protocol::OpenAi),
+            Some("@opencode/ai/providers/openai-compatible/responses")
+        );
+        assert_eq!(
+            opencode_package(&Protocol::OpenAiChat),
+            Some("@opencode/ai/providers/openai-compatible")
+        );
+        assert_eq!(
+            opencode_package(&Protocol::Anthropic),
+            Some("@opencode/ai/providers/anthropic-compatible")
+        );
+        assert_eq!(opencode_package(&Protocol::AnthropicComplete), None);
+        assert_eq!(
+            opencode_package(&Protocol::Custom { name: "x".into() }),
+            None
+        );
+    }
+
+    #[test]
+    fn opencode_settings_paths_per_scope() {
+        let dir = TempDir::new("opencode-paths");
+        let home = &dir.0;
+        let root = dir.path("project");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 无既有文件：用户级与项目级都新建 opencode.json
+        assert_eq!(
+            OpenCode.settings_path(Scope::User, home, &root),
+            home.join(".config/opencode/opencode.json")
+        );
+        assert_eq!(
+            OpenCode.settings_path(Scope::ProjectShared, home, &root),
+            root.join("opencode.json")
+        );
+
+        // 全局：既有 .json 改写之；出现 .jsonc（同目录优先级更高）改判 .jsonc
+        let cfg = home.join(".config/opencode");
+        std::fs::create_dir_all(&cfg).unwrap();
+        dir.write(".config/opencode/opencode.json", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::User, home, &root),
+            cfg.join("opencode.json")
+        );
+        dir.write(".config/opencode/opencode.jsonc", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::User, home, &root),
+            cfg.join("opencode.jsonc")
+        );
+
+        // 项目级：根 .json → 根 .jsonc → .opencode/*（晚于直接文件加载）逐级胜出
+        dir.write("project/opencode.json", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::ProjectShared, home, &root),
+            root.join("opencode.json")
+        );
+        dir.write("project/opencode.jsonc", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::ProjectShared, home, &root),
+            root.join("opencode.jsonc")
+        );
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        dir.write("project/.opencode/opencode.json", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::ProjectShared, home, &root),
+            root.join(".opencode/opencode.json")
+        );
+        dir.write("project/.opencode/opencode.jsonc", "{}");
+        assert_eq!(
+            OpenCode.settings_path(Scope::ProjectShared, home, &root),
+            root.join(".opencode/opencode.jsonc")
+        );
+    }
+
+    #[test]
+    fn opencode_menu_metadata_is_target_owned() {
+        // 无 gitignored 项目变体：只支持用户级 + 项目共享级
+        assert_eq!(
+            OpenCode
+                .supported_scopes()
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>(),
+            [Scope::User, Scope::ProjectShared]
+        );
+        assert!(OpenCode.credential_styles().is_none());
+        assert_eq!(OpenCode.model_kind(), Some(ModelKind::Catalog));
+        assert_eq!(Codex.model_kind(), Some(ModelKind::Main));
+    }
+
+    #[test]
+    fn opencode_apply_creates_minimal_config() {
+        let dir = TempDir::new("opencode-create");
+        let target = OpenCode.settings_path(Scope::User, &dir.0, Path::new("/unused"));
+        let r = opencode_record();
+        let opts = opencode_opts(&["model-a", "model-b"], Some("model-a"));
+
+        // dry-run：完整计划、不建目录不落盘
+        let plan = OpenCode
+            .apply(&r, &target, opts.clone(), true)
+            .expect("dry run");
+        assert!(plan.dry_run);
+        assert!(plan.backup.is_none());
+        assert!(plan.note.is_none(), "base_url 带 /v1，无提示");
+        assert_eq!(
+            plan.writes
+                .iter()
+                .map(|w| w.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "providers.makara.name",
+                "providers.makara.package",
+                "providers.makara.settings.baseURL",
+                "providers.makara.settings.apiKey",
+                "providers.makara.models.model-a",
+                "providers.makara.models.model-b",
+                "model",
+            ]
+        );
+        assert!(!target.exists(), "dry-run 不得落盘");
+        assert!(!target.parent().unwrap().exists(), "dry-run 不得建目录");
+
+        let outcome = OpenCode
+            .apply(&r, &target, opts, false)
+            .expect("apply must succeed");
+        assert!(!outcome.dry_run);
+        assert!(outcome.backup.is_none(), "首次写入无备份");
+        assert!(outcome.removes.is_empty(), "全新配置无移除项");
+
+        // 快照：完整结构（OpenCode 2.6.7 v2 schema，漂移在此先红）
+        let v = opencode_applied_json(&target);
+        let expect = serde_json::json!({
+            "providers": {
+                "makara": {
+                    "name": "gateway",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {
+                        "baseURL": "https://gw.example.com/v1",
+                        "apiKey": "sk-openai-abcdefghijklmnop",
+                    },
+                    "models": {
+                        "model-a": {},
+                        "model-b": {},
+                    }
+                }
+            },
+            "model": "makara/model-a",
+        });
+        assert_eq!(v, expect);
+
+        let raw = std::fs::read_to_string(&target).unwrap();
+        assert!(raw.ends_with('\n'), "落盘文本应以换行结尾");
+
+        // current 读回（OpenCode 的 apiKey 复用 api_key 旧值槽，掩码展示）
+        let creds = OpenCode.current(&target).unwrap().expect("exists");
+        assert_eq!(creds.base_url.as_deref(), Some("https://gw.example.com/v1"));
+        assert_eq!(creds.api_key.as_deref(), Some("sk-openai-abcdefghijklmnop"));
+        assert_eq!(creds.model.as_deref(), Some("makara/model-a"));
+    }
+
+    #[test]
+    fn opencode_preserves_jsonc_comments_and_existing_fields() {
+        let dir = TempDir::new("opencode-jsonc");
+        let original = r#"{
+  // user comment before providers
+  "$schema": "https://opencode.ai/config.json",
+  "model": "anthropic/claude-sonnet",
+  "providers": {
+    "openai": { "models": { "gpt-5": {} } },
+    "makara": {
+      // keep this note
+      "settings": { "timeout": 600000 },
+      "models": {
+        "model-a": { "limit": { "context": 100000 } },
+        "model-stale": {},
+      },
+    },
+  },
+  "theme_ignored": true, // trailing comment
+}
+"#;
+        let target = dir.write("opencode.jsonc", original);
+        let r = opencode_record();
+        let opts = opencode_opts(&["model-a", "model-b"], Some("model-b"));
+
+        let outcome = OpenCode
+            .apply(&r, &target, opts.clone(), false)
+            .expect("apply must succeed");
+        assert!(outcome.backup_new);
+        assert_eq!(
+            outcome.removes,
+            vec!["providers.makara.models.model-stale"],
+            "未选中的既有模型必须预告移除"
+        );
+        let raw = std::fs::read_to_string(&target).unwrap();
+
+        // 注释与排版完整保留（JSONC 共用路径的核心契约）
+        assert!(
+            raw.contains("// user comment before providers"),
+            "raw={raw}"
+        );
+        assert!(raw.contains("// keep this note"), "raw={raw}");
+        assert!(raw.contains("// trailing comment"), "raw={raw}");
+        // 未托管字段原样
+        assert!(raw.contains("\"$schema\": \"https://opencode.ai/config.json\""));
+        assert!(raw.contains("\"theme_ignored\": true"));
+        assert!(raw.contains("\"timeout\": 600000"));
+        assert!(raw.contains("\"context\": 100000"), "用户既有模型条目保留");
+        assert!(!raw.contains("model-stale"), "未选中的既有模型必须被移除");
+        assert!(raw.contains("\"gpt-5\""), "其他 provider 原样保留");
+
+        let v = opencode_applied_json(&target);
+        assert_eq!(
+            v["providers"]["openai"]["models"]["gpt-5"],
+            serde_json::json!({})
+        );
+        let makara = &v["providers"]["makara"];
+        assert_eq!(makara["name"], "gateway", "组名用记录名（D88）");
+        assert_eq!(
+            makara["package"],
+            "@opencode/ai/providers/openai-compatible"
+        );
+        assert_eq!(makara["settings"]["baseURL"], "https://gw.example.com/v1");
+        assert_eq!(makara["settings"]["apiKey"], "sk-openai-abcdefghijklmnop");
+        assert_eq!(makara["settings"]["timeout"], 600_000);
+        assert_eq!(makara["models"]["model-a"]["limit"]["context"], 100_000);
+        assert_eq!(makara["models"]["model-b"], serde_json::json!({}));
+        assert_eq!(v["model"], "makara/model-b");
+
+        // 备份 = 接入前原貌
+        let bak = outcome.backup.expect("已存在文件必须有备份");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+
+        // 幂等：重复 apply 文本一致、备份不被覆盖
+        let again = OpenCode.apply(&r, &target, opts, false).expect("reapply");
+        assert!(!again.backup_new, "沿用首次备份");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+    }
+
+    #[test]
+    fn opencode_model_none_leaves_default_untouched() {
+        let dir = TempDir::new("opencode-nomodel");
+        let target = dir.write("opencode.json", r#"{"model":"anthropic/claude-sonnet"}"#);
+        let r = opencode_record();
+        let opts = opencode_opts(&["model-a", "model-b"], None);
+
+        let outcome = OpenCode
+            .apply(&r, &target, opts, false)
+            .expect("apply must succeed");
+        assert!(
+            !outcome.writes.iter().any(|w| w.path == "model"),
+            "opts.model = None 不得预告写 model"
+        );
+        let v = opencode_applied_json(&target);
+        assert_eq!(v["model"], "anthropic/claude-sonnet", "既有默认模型不动");
+        assert!(v["providers"]["makara"]["models"]["model-a"].is_object());
+        assert!(v["providers"]["makara"]["models"]["model-b"].is_object());
+    }
+
+    #[test]
+    fn opencode_selection_writes_only_chosen_models() {
+        let dir = TempDir::new("opencode-select");
+        let target = dir.write(
+            "opencode.json",
+            r#"{"providers":{"makara":{"models":{"model-a":{},"model-stale":{}}}}}"#,
+        );
+        let r = opencode_record();
+        let opts = opencode_opts(&["model-b"], None);
+
+        let plan = OpenCode
+            .apply(&r, &target, opts.clone(), true)
+            .expect("dry run");
+        assert_eq!(
+            plan.writes
+                .iter()
+                .filter(|w| w.path.starts_with("providers.makara.models."))
+                .map(|w| w.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["providers.makara.models.model-b"],
+            "只新增选中的模型"
+        );
+        assert_eq!(
+            plan.removes,
+            vec![
+                "providers.makara.models.model-a",
+                "providers.makara.models.model-stale"
+            ],
+            "未选中的既有模型全部列入移除"
+        );
+
+        OpenCode.apply(&r, &target, opts, false).expect("apply");
+        let v = opencode_applied_json(&target);
+        let models = v["providers"]["makara"]["models"]
+            .as_object()
+            .expect("models object");
+        assert_eq!(models.len(), 1);
+        assert!(models.contains_key("model-b"));
+    }
+
+    #[test]
+    fn opencode_note_warns_missing_v1() {
+        let dir = TempDir::new("opencode-note");
+        let target = dir.write("opencode.json", "{}");
+        let mut r = opencode_record();
+        r.base_url = "https://gw.example.com".into();
+
+        let outcome = OpenCode
+            .apply(&r, &target, opencode_opts(&["model-a"], None), true)
+            .expect("dry run");
+        let note = outcome.note.expect("缺 /v1 必须有提示");
+        assert!(note.contains("/v1"), "note={note}");
+        assert!(!note.contains("no models"), "note={note}");
+    }
+
+    #[test]
+    fn opencode_requires_selected_models_and_valid_default() {
+        let dir = TempDir::new("opencode-validate");
+        let target = dir.path("opencode.json");
+        let r = opencode_record();
+
+        let err = OpenCode
+            .apply(&r, &target, ApplyOptions::default(), true)
+            .expect_err("未选模型必须拒绝");
+        assert!(err.to_string().contains("select at least one model"));
+
+        let err = OpenCode
+            .apply(&r, &target, opencode_opts(&["nope"], None), true)
+            .expect_err("记录里没有的模型必须拒绝");
+        assert!(err.to_string().contains("not on this record"));
+
+        let err = OpenCode
+            .apply(
+                &r,
+                &target,
+                opencode_opts(&["model-a"], Some("model-b")),
+                true,
+            )
+            .expect_err("默认模型必须在选中集合内");
+        assert!(err
+            .to_string()
+            .contains("must be one of the selected models"));
+
+        let mut empty = opencode_record();
+        empty.models = Vec::new();
+        let err = OpenCode
+            .apply(&empty, &target, opencode_opts(&["model-a"], None), true)
+            .expect_err("空模型记录必须拒绝");
+        assert!(err.to_string().contains("no models"));
+        assert!(!target.exists(), "校验失败不得落盘");
+    }
+
+    #[test]
+    fn opencode_provider_name_normalizes_record_name() {
+        let mut r = opencode_record();
+        r.name = "  OpenCode Go  ".into();
+        assert_eq!(
+            opencode_provider_name(&r),
+            "OpenCode Go",
+            "记录名去除首尾空白"
+        );
+        r.name = "  A\t B\nC\u{0007}  ".into();
+        assert_eq!(opencode_provider_name(&r), "A B C", "空白/控制字符合并");
+        r.name = "   ".into();
+        assert_eq!(opencode_provider_name(&r), "Makara", "空记录名回退产品名");
+
+        // 名称长度护栏：48 字符（Unicode 标量）截断 + …
+        r.name = "模".repeat(60);
+        let name = opencode_provider_name(&r);
+        assert_eq!(name.chars().count(), 48);
+        assert!(name.ends_with('…'));
+        assert!(name.chars().take(47).all(|c| c == '模'));
+
+        // 其余符号原样保留（引号/反斜杠由 JSONC 序列化转义）
+        r.name = "OpenAI \"主力\" \\ 镜像".into();
+        assert_eq!(opencode_provider_name(&r), "OpenAI \"主力\" \\ 镜像");
+    }
+
+    #[test]
+    fn opencode_malformed_config_aborts_without_touching_file() {
+        let dir = TempDir::new("opencode-bad");
+        let broken = dir.write("opencode.json", "{ not json !!!");
+        let r = opencode_record();
+        let opts = opencode_opts(&["model-a"], None);
+        let err = OpenCode
+            .apply(&r, &broken, opts.clone(), false)
+            .expect_err("损坏配置必须中止");
+        assert!(err.to_string().contains("not valid JSON"));
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{ not json !!!");
+        assert!(OpenCode.current(&broken).is_err());
+
+        // 根不是对象：拒绝（不得把数组覆盖成对象）
+        let array = dir.write("array.json", "[]");
+        assert!(OpenCode.current(&array).is_err());
+        assert!(OpenCode.apply(&r, &array, opts.clone(), false).is_err());
+
+        // providers / providers.makara / settings / models 被非对象占用：
+        // 干跑与实际写盘同样提前拒绝，原文件不变
+        for (name, raw, expected) in [
+            ("badshape-dry.json", r#"{"providers": []}"#, "`providers`"),
+            (
+                "badmakara-dry.json",
+                r#"{"providers":{"makara":[]}}"#,
+                "`providers.makara`",
+            ),
+            (
+                "badsettings-dry.json",
+                r#"{"providers":{"makara":{"settings":[]}}}"#,
+                "`settings`",
+            ),
+        ] {
+            let bad = dir.write(name, raw);
+            let err = OpenCode
+                .apply(&r, &bad, opts.clone(), true)
+                .expect_err("非对象托管容器必须干跑即拒");
+            assert!(err.to_string().contains(expected), "err={err}");
+            assert_eq!(std::fs::read_to_string(&bad).unwrap(), raw);
+        }
+
+        // providers 被非对象占用：真实写同样拒绝并保留原貌
+        let bad_shape = dir.write("badshape.json", r#"{"providers": []}"#);
+        let err = OpenCode
+            .apply(&r, &bad_shape, opts.clone(), false)
+            .expect_err("providers 非对象必须中止");
+        assert!(err.to_string().contains("`providers`"));
+        assert_eq!(
+            std::fs::read_to_string(&bad_shape).unwrap(),
+            r#"{"providers": []}"#
+        );
+
+        // models 被非对象占用：干跑同样提前拒绝
+        let bad_models = dir.write(
+            "badmodels.json",
+            r#"{"providers":{"makara":{"models":[]}}}"#,
+        );
+        let err = OpenCode
+            .apply(&r, &bad_models, opts, true)
+            .expect_err("models 非对象必须中止");
+        assert!(err.to_string().contains("`models`"));
+        assert_eq!(
+            std::fs::read_to_string(&bad_models).unwrap(),
+            r#"{"providers":{"makara":{"models":[]}}}"#
+        );
+    }
+
+    #[test]
+    fn opencode_current_reads_object_model_selector() {
+        let dir = TempDir::new("opencode-current");
+        let absent = dir.path("absent.json");
+        assert_eq!(OpenCode.current(&absent).unwrap(), None);
+
+        let target = dir.write(
+            "opencode.json",
+            r#"{"model":{"providerID":"anthropic","model":"claude-sonnet"},"providers":{"makara":{"settings":{"baseURL":"https://a.b/v1","apiKey":"abcd1234efgh"}}}}"#,
+        );
+        let creds = OpenCode.current(&target).unwrap().expect("file exists");
+        assert_eq!(creds.base_url.as_deref(), Some("https://a.b/v1"));
+        assert_eq!(creds.api_key.as_deref(), Some("abcd1234efgh"));
+        assert_eq!(creds.model.as_deref(), Some("anthropic/claude-sonnet"));
+    }
+
+    // ---- JSONC 共用路径（D83）：Claude settings.json 同口径 ----
+
+    #[test]
+    fn claude_settings_accepts_jsonc_and_preserves_comments() {
+        let dir = TempDir::new("claude-jsonc");
+        let original = r#"{
+  // user's own note
+  "model": "sonnet",
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", // keep me
+  },
+}
+"#;
+        let target = dir.write(".x.json", original);
+        let r = anthropic_record();
+
+        let outcome = ClaudeCode
+            .apply(&r, &target, ApplyOptions::default(), false)
+            .expect("apply must succeed");
+        let raw = std::fs::read_to_string(&target).unwrap();
+        assert!(raw.contains("// user's own note"), "raw={raw}");
+        assert!(raw.contains("// keep me"), "raw={raw}");
+
+        let v = read_json_value(&target)
+            .expect("parse jsonc")
+            .expect("file exists");
+        assert_eq!(v["model"], "sonnet");
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "https://relay.example.com");
+        assert_eq!(
+            v["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-ant-api03-abcdefghijklmnop"
+        );
+        let bak = outcome.backup.expect("已存在文件必须有备份");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+    }
+
     // ---- current ----
 
     #[test]
@@ -1800,5 +2983,20 @@ wire_api = "chat"
             .apply(&anthropic_record(), &target, ApplyOptions::default(), false)
             .expect("apply must succeed");
         assert!(ClaudeCode.current(&target).unwrap().is_some());
+
+        // OpenCode：同样只基于临时目录里的伪 home（配置目录 = `.config/opencode`）
+        assert!(!OpenCode.detect(&dir.0));
+        std::fs::create_dir_all(dir.path(".config/opencode")).unwrap();
+        assert!(OpenCode.detect(&dir.0));
+        let oc_target = OpenCode.settings_path(Scope::User, &dir.0, Path::new("/unused"));
+        OpenCode
+            .apply(
+                &opencode_record(),
+                &oc_target,
+                opencode_opts(&["model-a"], None),
+                false,
+            )
+            .expect("apply must succeed");
+        assert!(OpenCode.current(&oc_target).unwrap().is_some());
     }
 }

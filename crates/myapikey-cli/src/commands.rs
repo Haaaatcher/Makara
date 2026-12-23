@@ -662,8 +662,10 @@ pub enum ModelArg {
 pub struct UseFlags {
     /// 供给范围（已校验）。
     pub scope: UseScope,
-    /// 模型映射来源（D60）。
+    /// 模型映射 / 默认模型来源（D60/D66）。
     pub model: ModelArg,
+    /// 要写入目标的模型清单（D86：OpenCode，逗号分隔）。
+    pub models: Option<String>,
     /// ANTHROPIC_API_KEY 形态（默认 ANTHROPIC_AUTH_TOKEN）。
     pub api_key_style: bool,
     /// 只展示计划不写盘。
@@ -723,19 +725,30 @@ pub fn use_target(target: Option<&str>, into: Option<&str>, flags: &UseFlags) ->
         prompt::warn(&w.message);
     }
 
-    let (model_mapping, main_model, mapping_note) =
-        resolve_model(&flags.model, &record.models, interactive, tgt.model_kind())?;
+    let resolved = resolve_model(
+        &flags.model,
+        flags.models.as_deref(),
+        &record.models,
+        interactive,
+        tgt.model_kind(),
+    )?;
 
     // 计划先行：dry-run 与实际写走同一份 core 计划，展示被替换的旧值
     let opts = ApplyOptions {
-        model_mapping,
-        model: main_model,
+        model_mapping: resolved.mapping,
+        model: resolved.model,
+        models: resolved.selected_models,
         api_key_style,
     };
     let plan = tgt.apply(record, &path, opts.clone(), true)?;
     print_plan(scope, tgt.as_ref(), &path, &plan)?;
-    if let Some(reason) = mapping_note {
-        println!("  Model mapping: not touched ({reason})");
+    if let Some(reason) = resolved.note {
+        let label = if tgt.model_kind() == Some(ModelKind::Catalog) {
+            "Default model"
+        } else {
+            "Model mapping"
+        };
+        println!("  {label}: not touched ({reason})");
     }
     if let Some(note) = &plan.note {
         println!("  Note   : {note}");
@@ -852,50 +865,74 @@ fn to_use_scope(s: Scope) -> UseScope {
     }
 }
 
-/// 模型映射决策（D65 纯逐别名）：返回（映射集合，"映射未动"的计划注记
-/// ——Some 时映射必为空）。
+/// 模型决策结果（D65/D66/D86）：别名映射、默认/主模型、未动注记、
+/// 写入目标模型的选中清单。
+#[derive(Debug)]
+struct ResolvedModels {
+    /// 别名映射（Claude Code 消费）。
+    mapping: ModelMapping,
+    /// 默认模型 / 主模型（Codex / OpenCode 顶层 `model`；`None` 不动）。
+    model: Option<String>,
+    /// "模型未动" 计划注记（打印 `Model mapping: not touched (...)`）。
+    note: Option<&'static str>,
+    /// 要写入的模型清单（仅 OpenCode `Catalog` 目标非空）。
+    selected_models: Vec<String>,
+}
+
+/// 模型写入决策（D65 纯逐别名 / D66 主模型 / D86 OpenCode 模型清单多选）。
 ///
-/// `--model-map` / `--no-model` 显式直达。Auto 交互按 [`ModelKind`] 分支：
-/// `Aliases` = opus / sonnet / haiku 三菜单（选项 = 记录模型 + "Leave
-/// untouched"，全留空 = 不动并注明）；`Main` = 单菜单选主模型（Codex）。
-/// Auto 非交互拒绝——映射是逐别名的用户决策，不猜（单模型也不自动）。
-/// 记录无模型 → 跳过并注明出路。
+/// `Catalog` 型目标（OpenCode）：先确定要写入的模型集合（`--models` 显式
+/// 或交互勾选），再选默认模型（`--model` 必须是集合内成员 / `--no-model`
+/// 不动 / 交互菜单）。其余目标传 `--models` 直接报错；`--model-map` /
+/// `--no-model` / Auto 交互按 [`ModelKind`] 分支，语义不变。
 ///
 /// # Errors
-/// Auto 且非交互（未给 `--model-map` / `--no-model`）。
+/// 非交互缺 `--models`、选了记录里没有的模型、默认模型不在选中集合、
+/// Auto 非交互（未给 `--model-map` / `--no-model`）等。
 fn resolve_model(
     arg: &ModelArg,
+    models_flag: Option<&str>,
     models: &[String],
     interactive: bool,
     kind: Option<ModelKind>,
-) -> Result<(ModelMapping, Option<String>, Option<&'static str>)> {
-    match arg {
-        ModelArg::PerAlias(map) => Ok((map.clone(), None, None)),
+) -> Result<ResolvedModels> {
+    if kind == Some(ModelKind::Catalog) {
+        return resolve_catalog_model(arg, models_flag, models, interactive);
+    }
+    if models_flag.is_some() {
+        return Err(Error::Usage(
+            "--models is only for targets that select a model list (e.g. OpenCode)".into(),
+        ));
+    }
+
+    let (mapping, model, note) = match arg {
+        ModelArg::PerAlias(map) => (map.clone(), None, None),
         ModelArg::MainModel(m) => match kind {
-            Some(ModelKind::Main) | None => Ok((
-                ModelMapping::default(),
-                Some(m.clone()),
-                None,
-            )),
-            Some(ModelKind::Aliases) => Err(Error::Usage(
-                "this target maps models per-alias; use --model-map opus=X,sonnet=Y,haiku=Z"
-                    .into(),
-            )),
+            Some(ModelKind::Main) | None => (ModelMapping::default(), Some(m.clone()), None),
+            Some(ModelKind::Aliases) => {
+                return Err(Error::Usage(
+                    "this target maps models per-alias; use --model-map opus=X,sonnet=Y,haiku=Z"
+                        .into(),
+                ))
+            }
+            Some(ModelKind::Catalog) => {
+                return Err(Error::Usage(
+                    "this target selects a model list; pass --models <names>".into(),
+                ))
+            }
         },
-        ModelArg::Skip => Ok((
-            ModelMapping::default(),
-            None,
-            Some("--no-model"),
-        )),
-        ModelArg::Auto if models.is_empty() => Ok((
+        ModelArg::Skip => (ModelMapping::default(), None, Some("--no-model")),
+        ModelArg::Auto if models.is_empty() => (
             ModelMapping::default(),
             None,
             Some("record has no models; add models via `makara edit` or pass --model-map"),
-        )),
-        ModelArg::Auto if !interactive => Err(Error::Usage(
-            "model mapping is a user decision; pass --model-map <spec> or --no-model in non-interactive shells"
-                .into(),
-        )),
+        ),
+        ModelArg::Auto if !interactive => {
+            return Err(Error::Usage(
+                "model mapping is a user decision; pass --model-map <spec> or --no-model in non-interactive shells"
+                    .into(),
+            ))
+        }
         ModelArg::Auto => match kind {
             Some(ModelKind::Aliases) => {
                 let mut map = ModelMapping::default();
@@ -913,9 +950,9 @@ fn resolve_model(
                     }
                 }
                 if map.is_empty() {
-                    Ok((map, None, Some("all aliases left untouched")))
+                    (map, None, Some("all aliases left untouched"))
                 } else {
-                    Ok((map, None, None))
+                    (map, None, None)
                 }
             }
             Some(ModelKind::Main) | None => {
@@ -923,19 +960,146 @@ fn resolve_model(
                 // 菜单选一个写入主模型键——未来无模型目标可在此短路跳过）
                 let mut labels = models.to_vec();
                 labels.push("Leave untouched (keep existing)".to_string());
-                let idx = prompt::select_from(&labels, "Which model should the tool use?")?;
+                let idx = prompt::select_from(&labels, "Which model should be the default?")?;
                 if idx < models.len() {
-                    Ok((ModelMapping::default(), Some(models[idx].clone()), None))
+                    (ModelMapping::default(), Some(models[idx].clone()), None)
                 } else {
-                    Ok((
+                    (
                         ModelMapping::default(),
                         None,
                         Some("model left untouched"),
-                    ))
+                    )
                 }
             }
+            Some(ModelKind::Catalog) => {
+                return Err(Error::Usage(
+                    "this target selects a model list; pass --models <names>".into(),
+                ))
+            }
         },
+    };
+    Ok(ResolvedModels {
+        mapping,
+        model,
+        note,
+        selected_models: Vec::new(),
+    })
+}
+
+/// OpenCode 模型清单多选 + 默认模型决策（D86）：先确定写入集合，再从
+/// 选中集合里选默认模型（或保持现状）。
+///
+/// # Errors
+/// 同 [`select_catalog_models`]；`--model-map`（逐别名）不适用于本目标；
+/// 默认模型不在选中集合；非交互 Auto 缺 `--model` / `--no-model`。
+fn resolve_catalog_model(
+    arg: &ModelArg,
+    models_flag: Option<&str>,
+    models: &[String],
+    interactive: bool,
+) -> Result<ResolvedModels> {
+    // 先拒逐别名映射再进入模型清单选择：交互态不能先弹一轮多选才报错，
+    // 非交互态也应直接给出正确的出路提示。
+    let per_alias_unsupported = || {
+        Error::Usage(
+            "this target does not map models per-alias; use --models <names> with --model <id> or --no-model"
+                .into(),
+        )
+    };
+    if matches!(arg, ModelArg::PerAlias(_)) {
+        return Err(per_alias_unsupported());
     }
+    let selected = select_catalog_models(models_flag, models, interactive)?;
+    let (model, note) = match arg {
+        ModelArg::PerAlias(_) => return Err(per_alias_unsupported()),
+        ModelArg::MainModel(m) => {
+            if !selected.iter().any(|x| x == m) {
+                return Err(Error::Usage(format!(
+                    "default model '{m}' must be one of the selected models ({})",
+                    selected.join(", ")
+                )));
+            }
+            (Some(m.clone()), None)
+        }
+        ModelArg::Skip => (None, Some("--no-model")),
+        ModelArg::Auto if !interactive => {
+            return Err(Error::Usage(
+                "default model is a user decision; pass --model <id> or --no-model in non-interactive shells"
+                    .into(),
+            ))
+        }
+        ModelArg::Auto => {
+            let mut labels = selected.clone();
+            labels.push("Leave untouched (keep existing)".to_string());
+            let idx = prompt::select_from(&labels, "Which model should be the default?")?;
+            if idx < selected.len() {
+                (Some(selected[idx].clone()), None)
+            } else {
+                (None, Some("model left untouched"))
+            }
+        }
+    };
+    Ok(ResolvedModels {
+        mapping: ModelMapping::default(),
+        model,
+        note,
+        selected_models: selected,
+    })
+}
+
+/// 解析并校验要写入 OpenCode 的模型清单（D86）：`--models` 显式逗号分隔
+/// （必须来自记录模型列表、去重保序）；缺省时交互多选（默认全不勾，空格
+/// 勾选回车确认），非交互直接拒绝要求显式 `--models`。
+///
+/// # Errors
+/// 记录无模型、`--models` 为空/含记录外模型、交互全不选、非交互缺 `--models`。
+fn select_catalog_models(
+    flag: Option<&str>,
+    models: &[String],
+    interactive: bool,
+) -> Result<Vec<String>> {
+    if models.is_empty() {
+        return Err(Error::Usage(
+            "record has no models; add models via `makara edit` before applying to this target"
+                .into(),
+        ));
+    }
+    if let Some(spec) = flag {
+        let mut picked: Vec<String> = Vec::new();
+        for raw in spec.split(',') {
+            let model = raw.trim();
+            if model.is_empty() {
+                continue;
+            }
+            if !models.iter().any(|m| m == model) {
+                return Err(Error::Usage(format!(
+                    "model '{model}' is not on this record; available: {}",
+                    models.join(", ")
+                )));
+            }
+            if !picked.iter().any(|m| m == model) {
+                picked.push(model.to_string());
+            }
+        }
+        if picked.is_empty() {
+            return Err(Error::Usage(
+                "--models has no items; expected comma-separated model names".into(),
+            ));
+        }
+        return Ok(picked);
+    }
+    if !interactive {
+        return Err(Error::Usage(
+            "select models to write with --models <name1,name2> in non-interactive shells".into(),
+        ));
+    }
+    let picked = prompt::multiselect_from(models, "Models to write", false);
+    if picked.is_empty() {
+        return Err(Error::Usage(
+            "no models selected; select at least one model to write".into(),
+        ));
+    }
+    Ok(picked)
 }
 
 /// 解析 `--model-map` 规格：`opus=X,sonnet=Y,haiku=Z`——逗号分隔的
@@ -1087,6 +1251,9 @@ fn print_plan(scope: UseScope, tgt: &dyn Target, path: &Path, plan: &ApplyOutcom
         }
         if let Some(k) = &cur.api_key {
             println!("  Old    : api key = {}", mask_secret(k));
+        }
+        if let Some(m) = &cur.model {
+            println!("  Old    : model = {m}");
         }
         for (label, m) in [
             ("opus alias", &cur.opus_model),
@@ -2438,6 +2605,93 @@ mod tests {
         assert!(parse_model_map("opus=").is_err());
         assert!(parse_model_map("opus").is_err());
         assert!(parse_model_map("mini=glm-5.2").is_err());
+    }
+
+    /// OpenCode 模型清单选择（D86）：显式 `--models` 校验、默认模型须在
+    /// 选中集合内、非交互不接受隐含默认、非 Catalog 目标拒绝 `--models`。
+    #[test]
+    fn catalog_model_selection_validates_and_defaults() {
+        use super::{resolve_model, select_catalog_models, ModelArg};
+        use myapikey_core::supply::ModelKind;
+
+        let models: Vec<String> = ["a", "b", "c"].iter().map(ToString::to_string).collect();
+        assert_eq!(
+            select_catalog_models(Some("b, a, b"), &models, false).unwrap(),
+            vec!["b".to_string(), "a".to_string()],
+            "去重保序"
+        );
+        assert!(select_catalog_models(Some(""), &models, false).is_err());
+        assert!(select_catalog_models(Some("z"), &models, false).is_err());
+        assert!(select_catalog_models(None, &models, false).is_err());
+        assert!(select_catalog_models(None, &[], true).is_err());
+
+        let resolved = resolve_model(
+            &ModelArg::MainModel("b".into()),
+            Some("a,b"),
+            &models,
+            false,
+            Some(ModelKind::Catalog),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.selected_models,
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(resolved.model.as_deref(), Some("b"));
+
+        // 默认模型不在选中集合 / 非交互 Auto 缺 --model/--no-model
+        assert!(resolve_model(
+            &ModelArg::MainModel("c".into()),
+            Some("a,b"),
+            &models,
+            false,
+            Some(ModelKind::Catalog),
+        )
+        .is_err());
+        assert!(resolve_model(
+            &ModelArg::Auto,
+            Some("a"),
+            &models,
+            false,
+            Some(ModelKind::Catalog),
+        )
+        .is_err());
+
+        let resolved = resolve_model(
+            &ModelArg::Skip,
+            Some("a"),
+            &models,
+            false,
+            Some(ModelKind::Catalog),
+        )
+        .unwrap();
+        assert_eq!(resolved.model, None);
+        assert_eq!(resolved.note, Some("--no-model"));
+        assert_eq!(resolved.selected_models, vec!["a".to_string()]);
+
+        // 非 Catalog 目标传 --models 直接报错
+        assert!(resolve_model(
+            &ModelArg::Auto,
+            Some("a"),
+            &models,
+            true,
+            Some(ModelKind::Aliases),
+        )
+        .is_err());
+
+        // Catalog 目标给 --model-map：先报逐别名不适用，而不是先要 --models
+        let err = resolve_model(
+            &ModelArg::PerAlias(super::ModelMapping::all("a")),
+            None,
+            &models,
+            false,
+            Some(ModelKind::Catalog),
+        )
+        .expect_err("逐别名映射对 Catalog 目标不适用");
+        assert!(
+            err.to_string().contains("does not map models per-alias"),
+            "err={err}"
+        );
     }
 
     // -------------------------------------------------------------------------

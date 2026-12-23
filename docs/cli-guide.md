@@ -135,7 +135,7 @@ Master passphrase: ********
 makara key 1
 ```
 
-**把凭证配置到 AI 工具**（当前支持 Claude Code 与 Codex CLI；写入前展示计划并确认，原配置自动备份）：
+**把凭证配置到 AI 工具**（当前支持 Claude Code、Codex CLI 与 OpenCode CLI；写入前展示计划并确认，原配置自动备份）：
 
 ```bash
 makara use                         # 无参数：终端里交互引导——选工具 → 选记录 → 选生效范围
@@ -145,16 +145,18 @@ cd /path/to/myproject
 makara use 1 --project             # 项目级：.claude/settings.local.json（个人，gitignore）
 makara use 1 --project --shared    # 项目共享变体：会被提交进 git，key 随仓库泄露，慎用
 makara use 1 --into codex          # Codex CLI：~/.codex/config.toml（仅用户级，无项目级）
+makara use 1 --into opencode       # OpenCode CLI：先选要写入的模型（交互勾选，或 --models a,b；项目级加 --project --shared）
 makara use 1 --dry-run             # 只看计划，不写盘
 ```
 
 显式参数永远优先，交互只补缺省项；脚本（非交互 / `--yes`）全程纯参数语义，不出任何菜单。**未安装的工具**在工具菜单中标注「not detected」且不可选（先装工具再配置）；确有需要可用 `--into <目标> --yes` 强行写入（如装前先配好）。
 
 - 默认写 `ANTHROPIC_AUTH_TOKEN`（Bearer 形态，三方网关/中转）；`--api-key` 切换为 `ANTHROPIC_API_KEY`（x-api-key 形态）；
-- **模型映射**（D65/D66 按 target 分派）：**Claude Code**（D65 纯逐别名）——`opus` / `sonnet` / `haiku` 三个别名各自映射到记录的模型（写入 `ANTHROPIC_DEFAULT_*_MODEL`，后台任务走 haiku 档），终端缺省交互逐别名三菜单（每项可选 Leave untouched），脚本用 `--model-map opus=X,sonnet=Y,haiku=Z`（子集合法）或 `--no-model` 跳过；不碰 `model` 主模型键——会话内 `/model` 切换不受影响。**Codex CLI**（D66）——单主模型键，交互单菜单选择（Leave untouched = 不动 `model` 键），脚本用 `--model <名>` 指定（对 Claude 用 `--model` 会报错并引导 `--model-map`）。记录没配模型 → 跳过映射并在计划里注明（出路：`makara edit` 补模型）；
+- **模型映射**（D65/D66 按 target 分派）：**Claude Code**（D65 纯逐别名）——`opus` / `sonnet` / `haiku` 三个别名各自映射到记录的模型（写入 `ANTHROPIC_DEFAULT_*_MODEL`，后台任务走 haiku 档），终端缺省交互逐别名三菜单（每项可选 Leave untouched），脚本用 `--model-map opus=X,sonnet=Y,haiku=Z`（子集合法）或 `--no-model` 跳过；不碰 `model` 主模型键——会话内 `/model` 切换不受影响。**Codex CLI**（D66）——单主模型键，交互单菜单选择（Leave untouched = 不动 `model` 键），脚本用 `--model <名>` 指定（对 Claude 用 `--model` 会报错并引导 `--model-map`）。**OpenCode CLI**（D86）——**模型清单多选 + 默认模型**：先选写入 `providers.makara.models` 的模型（交互为勾选式多选，默认全不选；脚本用 `--models a,b`，必须来自记录模型），再选**默认模型**（`--model <名>` 必须是选中模型之一，写入顶层 `model: "makara/<名>"`；`--no-model` 保持既有默认不动）；选中的既有模型条目保留你的自定义字段，**未选中的既有条目会被移除**。记录没配模型 → 无法供给 OpenCode（先 `makara edit` 补模型）；
 - **Codex 专属**（D66/D69，适配基准 **Codex CLI 0.170.0**）：key 写入 `model_providers.makara.experimental_bearer_token`（0600 保护；Codex 自定义 provider 的 key 三条路里唯一不依赖 shell 环境变量的落盘路径），`wire_api` 恒写 `responses`——**Codex 0.170.0 起已移除 chat 支持**，`openai-chat` 标签的记录会被直接拒绝（端点若实际服务 Responses API，把记录协议改回 `openai` 即可）；你手写的其他配置与其他 provider 表原样保留，顶层 `model_provider` 被改指 makara 时计划里会明确提示；
-- 只接受 Anthropic 族的记录（OpenAI 族记录直接拒绝），写完重启 Claude Code 会话生效；
-- 首次写入自动把原文件备份为 `settings.json.bak`（只建一次，永久保留接入 Makara 前的原貌）。
+- **OpenCode 专属**（D83/D86，适配基准 **OpenCode CLI 2.6.7**）：写入 `providers.makara`（`name` 用记录名，OpenCode `name` 无长度/字符集约束，展示前做最小规范化：折叠空白/控制字符、超出 48 字符时截为 47 字符 + `…`、空名回退 `Makara`；`package` / `settings.baseURL` / `settings.apiKey` / 只含选中模型的 `models`）与顶层 `model`；`package` 由记录协议标签决定（`openai` → `openai-compatible/responses`、`openai-chat` → `openai-compatible`、`anthropic` → `anthropic-compatible`），旧版 Anthropic Text Completions 与自定义标签直接拒绝。配置按 **JSONC** 改写（注释、尾逗号与既有排版原样保留）；全局优先改写既有 `opencode.jsonc`（其次 `opencode.json`，都没有才新建 `opencode.json`），项目级只支持共享变体（`--project --shared`，优先 `.opencode/` 下的配置）。`base_url` 按原样写入，不以 `/v1` 结尾时计划里给提示（OpenCode 自定义 provider 惯例需要 `/v1`）；若你曾用 `/connect` 或 `opencode auth login` 给名为 `makara` 的 provider 存过账号，该账号会优先于配置文件里的 key——用 `opencode auth logout makara <标签>` 移除后配置即生效；
+- Claude Code 只接受 Anthropic 族的记录（OpenAI 族记录直接拒绝），写完重启 Claude Code 会话生效；
+- 首次写入自动把原文件备份为同目录 `<原文件名>.bak`（如 `settings.json.bak`、`opencode.jsonc.bak`；只建一次，永久保留接入 Makara 前的原貌）。
 
 **验证 key 是否还有效**（真发一次 `/models` 请求，不消耗 token）：
 
@@ -270,7 +272,7 @@ Commands:
   search  Search records (fuzzy match on name, URL, notes)
   show    Show one record. Key is always masked; use --copy to put it on the clipboard
   key     Copy a record's API key to the clipboard (the key is never printed)
-  use     Apply a record's credentials to an AI tool's config (currently Claude Code). The plan is shown first; the key lands in the config file, never on screen
+  use     Apply a record's credentials to an AI tool's config (Claude Code, Codex CLI, OpenCode CLI). The plan is shown first; the key lands in the config file, never on screen
   edit    Edit a record field by field. Enter keeps the current value
   delete  Delete a record. Keeps a tombstone, purged after the grace period
   check   Check key validity via GET /models. Checks all records if no target given

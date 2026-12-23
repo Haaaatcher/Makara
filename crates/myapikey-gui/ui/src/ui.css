@@ -1020,6 +1020,9 @@ html[data-theme="light"] .toast-err {
 /* 字段小标签：每字段一行 muted 小字——仅靠 placeholder 的无标签形态
  * 在填过值之后就失去提示（用户点名改进） */
 .field-label { font-size: 12.5px; color: var(--muted); margin: 4px 2px 0; }
+.apply-model-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.apply-model-head .field-label { margin: 0; }
+.apply-model-list { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px; }
 .field { display: flex; flex-direction: column; gap: 2px; }
 
 /* 模型 chip：淡 accent 底 + accent 文字（此前灰底灰框存在感弱） */
