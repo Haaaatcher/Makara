@@ -103,10 +103,10 @@ cargo fmt                      # 格式化（提交前运行）
 1. **版本号**：workspace `Cargo.toml` 与 `crates/myapikey-gui/tauri.conf.json` 的 `version` 同步 bump
 1.5. **生态兼容核对（D69 发版红线）**：以各已接入生态（Claude Code / Codex CLI 等）**最新版本**为准核对供给适配行为（键名、协议支持、配置面），核对结果记入 design.md「§10.1 生态适配登记」表（版本 + 日期），并在 Release notes 中说明支持的生态版本；上游有破坏性变更（如 Codex 0.170.0 移除 `wire_api = "chat"`）必须先修适配再发版
 2. **签名构建（GUI）**：注入 `TAURI_SIGNING_PRIVATE_KEY`（私钥路径）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（取值见 `%USERPROFILE%\.tauri\myapikey-updater-README.txt`）再构建，产出安装包 + `.sig` 签名
-3. **更新清单**：`python scripts/make-latest-json.py <版本> [--breaking]` 生成 `latest.json`；破坏性版本**必须** `--breaking`——应用内守卫靠 notes 首行 `[breaking]` 标记与主版本提升双判定；Release notes **必须提及用户可见行为变化**（如 D50 的 stdout/stderr 分流——既有用户脚本的重定向假设会变）
+3. **更新清单**：`python scripts/make-latest-json.py <版本> [--breaking]` 生成 `latest.json`；破坏性版本**必须** `--breaking`——应用内守卫靠 notes 首行 `[breaking]` 标记与主版本提升双判定；Release notes **必须提及用户可见行为变化**（如 D50 的 stdout/stderr 分流——既有用户脚本的重定向假设会变），并**保留 macOS 首开指引段**——`release.yml` 的 `body` 让 CI 建的 Release 自动把它预置在更新日志之前（D81），手写说明覆盖自动生成内容时这一段照抄保留
 4. **CI 前置（一次性）**：仓库 Settings → Secrets 配置 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件内容）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 5. **打 tag**：`v<版本>` push 后 GitHub Actions 自动构建四平台 CLI 与 Windows GUI（签名）并挂 Release 附件
-6. **发布核对**：附件齐全（GUI exe + `.sig` + `latest.json` + CLI 四平台压缩包）；破坏性版本确认 notes 首行标记；`makara update` 与 GUI"检查更新"都能发现新版本
+6. **发布核对**：附件齐全（GUI exe + `.sig` + `latest.json` + CLI 四平台压缩包）；破坏性版本确认 notes 首行标记；Release 页顶部有 macOS 首开提示段（D81）；`makara update` 与 GUI"检查更新"都能发现新版本
 7. **发布后**：在干净环境装新版走一遍冒烟（init → add → sync 链路）
 
 ## 需要先征得同意（⚠️）

@@ -254,9 +254,21 @@ jobs:
           print('latest.json written for', version)
           PYEOF
 
+      # 固定正文（D81）：macOS 产物未签名/公证，浏览器下载的 dmg 首开被 Gatekeeper 以
+      # 「已损坏」拦截且没有「仍要打开」入口，每个 Release 页都必须带上做法。指定 body 时
+      # action 把它预置在自动生成的更新日志之前；手写说明覆盖自动生成内容时保留这一段
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          body: |
+            > [!WARNING]
+            > **macOS 首次打开提示「已损坏，无法打开」——应用没有损坏。** macOS 安装包没有 Apple 签名与公证，浏览器下载的文件带隔离属性，会被 Gatekeeper 直接拦截，且没有「仍要打开」入口。把 Makara.app 拖进「应用程序」文件夹后，在终端执行一条命令，再双击打开，只需做一次：
+            >
+            > ```bash
+            > xattr -rd com.apple.quarantine /Applications/Makara.app
+            > ```
+            >
+            > 弹框原文与 Makara.app 不在「应用程序」文件夹时的做法见 [README 常见问题](https://github.com/Haaaatcher/Makara#-常见问题)。
           generate_release_notes: true
           files: |
             dist/**/*.tar.gz
